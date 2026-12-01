@@ -186,7 +186,7 @@ def native_sens_program(cm, model_doses: bool, outputs, p: int):
     outputs_of = gr._outputs_of(cm, outputs)
     n = cm.n_states
     geom = cm.geom
-    P = max(p, 1)  # the kernels carry at least one direction (zero when p = 0)
+    P = p  # the directions the solve carries: none without derivatives (it skips them)
 
     def prepared(x, data):
         """The solver's inputs at ``x`` and their derivatives along each entry of ``x``
@@ -231,7 +231,7 @@ def native_sens_program(cm, model_doses: bool, outputs, p: int):
             dgot = tuple(jnp.where(jnp.isfinite(d), d, 0.0) for d in dgot)
         else:
             got, bad = inputs(*primals)
-            dgot = tuple(jnp.zeros((1,) + v.shape) for v in got)
+            dgot = tuple(jnp.zeros((0,) + v.shape) for v in got)
         return args, got, dgot, bad, size
 
     def solve(x, data):
@@ -256,7 +256,7 @@ def native_sens_program(cm, model_doses: bool, outputs, p: int):
         )
         status = jnp.where(bad, jb.BAD_ARRIVAL, status)
         real = jnp.isfinite(data["t_out"])
-        S = S[:, :p, :] / size[None, :, None] if p else S[:, :0, :]
+        S = S / size[None, :, None] if p else S
         S = jnp.where(real[:, None, None], S, 0.0)
         ys = jnp.where(real[:, None], ys, ys[0])
         return ys, S, status, most
