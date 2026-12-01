@@ -12,6 +12,10 @@ versioning; `0.x` releases may change the API.
   as the cores the process may use (its CPU affinity), not the machine's count. A batch of
   600 theophylline solves takes 15 ms instead of 38 ms on 12 cores, and a tenqsp-fit SAEM
   fit of theophylline 43 s instead of 74 s. Results are identical to the last digit.
+- **`derivatives=False` on the native backend skips the sensitivities entirely.** It still
+  carried one direction of zeros through every step; it now carries none. A values-only
+  batch of theophylline solves runs about 3 times faster than one with 3 directions. Values
+  agree with a derivative-carrying run to the solver's tolerance, as on the JAX backend.
 
 ## [0.9.2] — 2026-11-27
 A bug-fix release: three cases where transport could make a field negative, the native
