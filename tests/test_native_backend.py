@@ -180,6 +180,25 @@ def test_nested_batches():
     np.testing.assert_allclose(np.asarray(yn), np.asarray(yj), rtol=1e-8)
 
 
+def test_a_batch_in_slices(monkeypatch):
+    """A batch is solved in slices, one native call per slice: 37 scenarios (not a multiple of
+    the slice count) give the same numbers on one thread or several, and match JAX."""
+    from tenqsp.backends.native import program
+
+    sim = tq.Model.from_text(PK).simulator(outputs=["conc"], **TIGHT)
+    fj = sim.function(boluses(), wrt=["ka", "CL"])
+    fn = sim.function(boluses(), wrt=["ka", "CL"], backend="native")
+    Xs = jnp.asarray(fj.x0) * jnp.linspace(0.6, 1.6, 37)[:, None, None]
+    yj = np.asarray(jax.vmap(lambda X: fj(X)["conc"])(Xs))
+    got = []
+    for threads in (1, 3):
+        monkeypatch.setattr(program, "_POOL", None)
+        monkeypatch.setattr(program, "_workers", lambda threads=threads: threads)
+        got.append(np.asarray(jax.vmap(lambda X: fn(X)["conc"])(Xs)))
+    np.testing.assert_array_equal(got[0], got[1])
+    np.testing.assert_allclose(got[0], yj, rtol=1e-8)
+
+
 def test_invalid_values_give_nan_as_in_jax():
     """A division by zero, the log or square root of a negative number and 0 to a negative
     power give inf or NaN, as in JAX, not an error that ends the batch (an optimizer's trial

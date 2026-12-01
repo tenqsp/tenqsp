@@ -581,6 +581,26 @@ def run_one(theta, theta_dot, y0, y0_dot, b_time, b_time_dot, b_index, rise, ris
     return ys, ss.reshape(T, P, n), OK, most
 
 
+@njit(cache=True, nogil=True, error_model="numpy")
+def run_many(lo, hi, theta, theta_dot, y0, y0_dot, b_time, b_time_dot, b_index, rise,
+             rise_dot, i_start, i_start_dot, i_stop, i_stop_dot, i_index, i_rise, i_rise_dot,
+             t0, t1, t_out, rtol, atol, max_step, max_steps, YS, SS, st, mo):  # fmt: skip
+    """Scenarios ``lo`` to ``hi`` of a batch (every input with a leading scenario axis), each
+    as ``run_one``, into ``YS``, ``SS``, ``st`` and ``mo``: one call from Python for many
+    scenarios."""
+    for j in range(lo, hi):
+        ys, ss, status, most = run_one(
+            theta[j], theta_dot[j], y0[j], y0_dot[j], b_time[j], b_time_dot[j], b_index[j],
+            rise[j], rise_dot[j], i_start[j], i_start_dot[j], i_stop[j], i_stop_dot[j],
+            i_index[j], i_rise[j], i_rise_dot[j], t0[j], t1[j], t_out[j], rtol[j], atol[j],
+            max_step[j], max_steps[j],
+        )  # fmt: skip
+        YS[j] = ys
+        SS[j] = ss
+        st[j] = status
+        mo[j] = most
+
+
 @njit(cache=True, error_model="numpy")
 def _inputs_at(a, cands, i_start, i_stop, i_index, i_rise, i_rise_dot, P, n, t1):
     """The infusion input of the segment starting at ``a`` (constant on it), and its

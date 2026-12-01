@@ -5,6 +5,14 @@ versioning; `0.x` releases may change the API.
 
 ## [Unreleased]
 
+### Changed
+- **Faster batches on the native backend.** A batch of scenarios (`jax.vmap`, as a
+  population fit's steps take) was solved with one Python call per scenario; it is now cut
+  into a few slices per thread, each solved by one native call, and the threads are as many
+  as the cores the process may use (its CPU affinity), not the machine's count. A batch of
+  600 theophylline solves takes 15 ms instead of 38 ms on 12 cores, and a tenqsp-fit SAEM
+  fit of theophylline 43 s instead of 74 s. Results are identical to the last digit.
+
 ## [0.9.2] — 2026-11-27
 A bug-fix release: three cases where transport could make a field negative, the native
 backend on Windows with a cache path outside the code page, and much faster sparse solves for

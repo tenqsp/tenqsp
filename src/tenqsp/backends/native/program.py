@@ -9,7 +9,8 @@ programs, quick to trace. What runs natively: the solve with its forward sensiti
 (``bdf_template``), reached by ``jax.pure_callback`` inside a ``jax.custom_jvp`` whose
 tangent is the sensitivities times the tangent of ``x`` (a linear map, so reverse mode
 transposes it). Under ``jax.vmap`` (a batch of scenarios) the callback gets the whole batch
-(``vmap_method="broadcast_all"``) and numba runs the scenarios in parallel.
+(``vmap_method="broadcast_all"``) and solves it in slices, one native call per slice, on
+as many threads as the process has cores.
 
 Each model structure gets one module, written to the cache directory (``cache_dir``): its
 kernels (``rhs``, ``jac``, ``sens``, translated from its JAX right-hand side) in front of the
@@ -285,17 +286,18 @@ def native_sens_program(cm, model_doses: bool, outputs, p: int):
 
 
 _POOL = None
+SLICES = 4  # slices of a batch per thread: the threads finish together
 
 
 def _pool():
-    """The threads that run a batch's scenarios (``run_one`` releases the GIL), one per core;
-    a numba ``prange`` loop did the same but added seconds to every model's first compile."""
+    """The threads that run a batch's slices (``run_many`` releases the GIL), one per core the
+    process may use; a numba ``prange`` loop did the same but added seconds to every model's
+    first compile."""
     global _POOL
     if _POOL is None:
         from concurrent.futures import ThreadPoolExecutor
 
-        _POOL = ThreadPoolExecutor(max_workers=max(1, os.cpu_count() or 1),
-                                   thread_name_prefix="tenqsp-native")  # fmt: skip
+        _POOL = ThreadPoolExecutor(max_workers=_workers(), thread_name_prefix="tenqsp-native")
     return _POOL
 
 
@@ -307,8 +309,9 @@ _INTS = (6, 13, 22)  # b_index, i_index, max_steps
 
 def _host(mod):
     """The callback: numpy arrays in (under ``jax.vmap``, with the same leading batch axes on
-    every input), each scenario solved natively on the pool's threads, numpy arrays out
-    with those leading axes."""
+    every input), the batch cut into ``SLICES`` slices per thread, each slice solved by one
+    native ``run_many`` call (not one Python call per scenario), numpy arrays out with those
+    leading axes."""
 
     def call(*ins):
         ins = [np.asarray(a) for a in ins]
@@ -319,19 +322,30 @@ def _host(mod):
             a = np.broadcast_to(a, batch + a.shape[a.ndim - r :]) if a.ndim - r != len(batch) else a
             a = a.reshape((U,) + a.shape[len(batch) :])
             flat.append(np.ascontiguousarray(a, dtype=np.int64 if k in _INTS else np.float64))
+        T, n, P = flat[18].shape[1], flat[2].shape[1], flat[1].shape[1]
+        YS = np.empty((U, T, n))
+        SS = np.empty((U, T, P, n))
+        st = np.empty(U, dtype=np.int64)
+        mo = np.empty(U, dtype=np.int64)
+        k = min(U, SLICES * _workers())
+        cuts = [U * i // k for i in range(k + 1)]
 
-        def one(j):
-            args = [f[j] for f in flat]
-            for k in (16, 17, 19, 21):  # t0, t1, rtol, max_step: numbers
-                args[k] = float(args[k])
-            args[22] = int(args[22])
-            return mod.run_one(*args)
+        def part(i):
+            mod.run_many(cuts[i], cuts[i + 1], *flat, YS, SS, st, mo)
 
-        outs = list(_pool().map(one, range(U))) if U > 1 else [one(0)]
-        YS = np.stack([o[0] for o in outs]).reshape(batch + outs[0][0].shape)
-        SS = np.stack([o[1] for o in outs]).reshape(batch + outs[0][1].shape)
-        st = np.array([o[2] for o in outs], dtype=np.int64).reshape(batch)
-        mo = np.array([o[3] for o in outs], dtype=np.int64).reshape(batch)
-        return YS, SS, st, mo
+        if k > 1:
+            list(_pool().map(part, range(k)))
+        else:
+            part(0)
+        return (YS.reshape(batch + YS.shape[1:]), SS.reshape(batch + SS.shape[1:]),
+                st.reshape(batch), mo.reshape(batch))  # fmt: skip
 
     return call
+
+
+def _workers() -> int:
+    """The cores this process may run on (its affinity, not the machine's count)."""
+    try:
+        return max(1, len(os.sched_getaffinity(0)))
+    except AttributeError:  # not on Linux
+        return max(1, os.cpu_count() or 1)
