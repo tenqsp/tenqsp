@@ -16,6 +16,14 @@ versioning; `0.x` releases may change the API.
   carried one direction of zeros through every step; it now carries none. A values-only
   batch of theophylline solves runs about 3 times faster than one with 3 directions. Values
   agree with a derivative-carrying run to the solver's tolerance, as on the JAX backend.
+- **Less overhead per native call.** The solver's 23 inputs crossed into the native solve as
+  23 arrays, and `jax.pure_callback` costs about 30 µs per array; they now cross as two
+  buffers (one of floats, one of integers), so a call's fixed cost falls from about 0.8 ms to
+  0.2 ms. It matters where a fit makes many small calls: tenqsp-fit SAEM on theophylline
+  with NONMEM's settings on one core takes 33 s instead of 37 s, and with the default
+  settings on 12 cores theophylline 24 s instead of 28 s, Friberg 34 s instead of 36 s,
+  warfarin 58 s instead of 69 s. Results are identical. The first use after upgrading
+  recompiles each model's native solver once.
 
 ## [0.9.2] — 2026-11-27
 A bug-fix release: three cases where transport could make a field negative, the native

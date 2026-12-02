@@ -245,6 +245,12 @@ def native_sens_program(cm, model_doses: bool, outputs, p: int):
             args["t_out"], args["rtol"], args["atol"][:n], args["max_step"], args["max_steps"],
         )  # fmt: skip
         ins = tuple(jnp.asarray(a) for a in ins)
+        layout = tuple(a.shape for a in ins)  # unpacked by _host
+        packed = (  # two buffers, not 23 arrays: each array a callback takes costs ~30 us
+            jnp.concatenate([a.astype(jnp.float64).ravel() for k, a in enumerate(ins)
+                             if k not in _INTS]),
+            jnp.concatenate([a.astype(jnp.int64).ravel() for k, a in enumerate(ins) if k in _INTS]),
+        )  # fmt: skip
         shapes = (
             jax.ShapeDtypeStruct((T, n), jnp.float64),
             jax.ShapeDtypeStruct((T, P, n), jnp.float64),
@@ -252,7 +258,7 @@ def native_sens_program(cm, model_doses: bool, outputs, p: int):
             jax.ShapeDtypeStruct((), jnp.int64),
         )
         ys, S, status, most = jax.pure_callback(
-            _host(mod), shapes, *ins, vmap_method="broadcast_all"
+            _host(mod, layout), shapes, *packed, vmap_method="broadcast_all"
         )
         status = jnp.where(bad, jb.BAD_ARRIVAL, status)
         real = jnp.isfinite(data["t_out"])
@@ -301,27 +307,30 @@ def _pool():
     return _POOL
 
 
-# the rank of each input of ``run_one`` (theta, its derivatives, y0, ..., max_steps): a batch
-# (``jax.vmap``, nested or not) adds leading axes to every one
-_RANKS = (1, 2, 1, 2, 1, 2, 1, 1, 2, 1, 2, 1, 2, 1, 1, 2, 0, 0, 1, 0, 1, 0, 0)
+# the inputs of ``run_one`` (theta, its derivatives, y0, ..., max_steps) that are integers
 _INTS = (6, 13, 22)  # b_index, i_index, max_steps
 
 
-def _host(mod):
-    """The callback: numpy arrays in (under ``jax.vmap``, with the same leading batch axes on
-    every input), the batch cut into ``SLICES`` slices per thread, each slice solved by one
-    native ``run_many`` call (not one Python call per scenario), numpy arrays out with those
-    leading axes."""
+def _host(mod, layout):
+    """The callback: the inputs packed in a float and an integer buffer (``layout``: each
+    input's shape for one scenario, in ``run_one``'s order), under ``jax.vmap`` with the same
+    leading batch axes on both; the batch cut into ``SLICES`` slices per thread, each slice
+    solved by one native ``run_many`` call (not one Python call per scenario), numpy arrays
+    out with those leading axes."""
+    sizes = [int(np.prod(s)) for s in layout]
 
-    def call(*ins):
-        ins = [np.asarray(a) for a in ins]
-        batch = ins[2].shape[: ins[2].ndim - _RANKS[2]]  # y0's leading axes
+    def call(fbuf, ibuf):
+        fbuf, ibuf = np.asarray(fbuf), np.asarray(ibuf)
+        batch = fbuf.shape[:-1]
         U = int(np.prod(batch)) if batch else 1
+        bufs = {False: fbuf.reshape(U, -1), True: ibuf.reshape(U, -1)}
+        at = {False: 0, True: 0}
         flat = []
-        for k, (a, r) in enumerate(zip(ins, _RANKS, strict=True)):
-            a = np.broadcast_to(a, batch + a.shape[a.ndim - r :]) if a.ndim - r != len(batch) else a
-            a = a.reshape((U,) + a.shape[len(batch) :])
-            flat.append(np.ascontiguousarray(a, dtype=np.int64 if k in _INTS else np.float64))
+        for k, (shape, size) in enumerate(zip(layout, sizes, strict=True)):
+            kind = k in _INTS
+            a = bufs[kind][:, at[kind] : at[kind] + size]
+            at[kind] += size
+            flat.append(np.ascontiguousarray(a).reshape((U,) + shape))
         T, n, P = flat[18].shape[1], flat[2].shape[1], flat[1].shape[1]
         YS = np.empty((U, T, n))
         SS = np.empty((U, T, P, n))
