@@ -62,9 +62,11 @@ Reading it:
 - A boundary condition stands right under its field's equation, as in a paper:
   `at a=0: I = k*B*P` is the renewal condition I(t, 0) = kBP (speed 1 along `a`, so the
   flux at that end is I itself); `at a=2: outflow` says what reaches the oldest age leaves
-  the model (§2.4). At another speed, a renewal is a flux: with `d_t(I) = -d_a(I/tau)`,
-  `at a=0: I/tau = k*B*P`. `at a=0: I = k*B*P` would hold the density there, and what
-  enters would be k*B*P/tau, not the k*B*P that B loses; the checker warns about it. The same term `k*B*P` is written in each equation it changes;
+  the model (§2.4). That form is right only because the speed is 1: the condition says
+  what enters, the flux, which is speed times density. At another speed, write the flux:
+  with `d_t(I) = -d_a(I/tau)` (age on [0, 1], a stage lasting tau),
+  `at a=0: I/tau = k*B*P`. `at a=0: I = k*B*P` would hold the density there instead, and
+  what enters would be k*B*P/tau, not the k*B*P that B loses; the checker warns about it. The same term `k*B*P` is written in each equation it changes;
   `m.explain()` lists where it appears and points out a place that is missing it.
 - The order of statements does not matter, except that each name is declared once.
 
