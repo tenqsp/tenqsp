@@ -22,8 +22,7 @@ versioning; `0.x` releases may change the API.
   0.2 ms. It matters where a fit makes many small calls: tenqsp-fit SAEM on theophylline
   with NONMEM's settings on one core takes 33 s instead of 37 s, and with the default
   settings on 12 cores theophylline 24 s instead of 28 s, Friberg 34 s instead of 36 s,
-  warfarin 58 s instead of 69 s. Results are identical. The first use after upgrading
-  recompiles each model's native solver once.
+  warfarin 58 s instead of 69 s. Results are identical.
 
 ## [0.9.2] — 2026-11-27
 A bug-fix release: three cases where transport could make a field negative, the native
