@@ -5,6 +5,16 @@ versioning; `0.x` releases may change the API.
 
 ## [Unreleased]
 
+### Added
+- **A warning for a renewal held as a density.** `at a=0: I = k*B` on a `one_way` axis
+  crossed at a speed other than 1 (an age axis on [0, 1] with `d_t(I) = -d_a(I/tau)`)
+  holds the density at age 0, so what enters per unit time is k*B/tau while B loses k*B:
+  cells are made or lost at the boundary by the factor of the speed. Nothing else showed
+  it (the model solves, refines and fits cleanly). The checker now warns, also when the
+  model is compiled, and gives the flux form, `at a=0: I/tau = k*B`; a density that is
+  meant is written as the flux it implies. Only a speed that is the number 1 is exempt,
+  so a speed of 1 at the parameters' defaults, which a fit may move, is warned too.
+
 ### Changed
 - **Faster batches on the native backend.** A batch of scenarios (`jax.vmap`, as a
   population fit's steps take) was solved with one Python call per scenario; it is now cut
