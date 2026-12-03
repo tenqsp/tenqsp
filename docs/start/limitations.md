@@ -9,11 +9,10 @@ Problems found in released versions, and their fixes, are a different list:
 
 ## Models
 
-- **Every model is solved numerically.** There are no closed-form (analytical) solutions,
-  not even for linear one-, two- or three-compartment PK; such a model is solved like any
-  other. It is exact to the solver's tolerance, but slower than a formula would be.
-- **A model needs at least one state:** an equation `d_t(...)` for a compartment or a field.
-  A model given only by formulas of `t` (a closed-form concentration, say) is refused.
+- **A model with equations is solved numerically**, also linear one- to three-compartment
+  PK: exact to the solver's tolerance, but slower than a formula would be. If you know the
+  closed form, write it as a [model given by formulas](../guide/formulas.md), which needs
+  no solver.
 - **Parameters are constant during a run.** A value that changes over time (weight,
   creatinine clearance, a concomitant drug) can be written as a formula of `t` with a
   conditional (`x1 if t < 24 else x2`), but there are no per-subject tables of values over
@@ -28,9 +27,9 @@ Problems found in released versions, and their fixes, are a different list:
 
 ## Estimation and exchange
 
-- **TenQSP simulates and differentiates; it does not estimate.** It gives exact derivatives
-  for an optimizer or a sampler of your choice ([Gradients and
-  sensitivities](../guide/gradients.md)), but has no fitting routines of its own.
+- **TenQSP itself does not estimate.** It gives exact derivatives for an optimizer or a
+  sampler ([Gradients and sensitivities](../guide/gradients.md)), and
+  [tenqsp-fit](https://tenqsp.github.io/tenqsp-fit/) uses them to fit models.
 - **Many subjects:** a function built for derivatives is compiled once per scenario *shape*
   (how many doses go where, how many output times). Subjects with different shapes can be
   padded to one ([Performance](../background/performance.md#many-subjects)).
