@@ -1313,6 +1313,44 @@ class _Checker:
                     )
                     return
 
+    def check_renewal_speed(self) -> None:
+        """A value held at the start of a one_way axis that is not crossed at speed 1.
+
+        ``at a=0: I = value`` holds the density there; what enters per unit time is then the
+        speed times the value. For a renewal (cells leaving a compartment, which loses
+        ``value``) that is not what the compartment loses, unless the speed is 1: material
+        is made or lost at the boundary by the factor of the speed, and nothing else shows
+        it (found 2026-12-03 on an age axis on [0, 1] crossed at 1/tau)."""
+        speed = {(t.target, t.axis): t.expr for t in self.ir.terms if t.kind == "advection"}
+        for b in self.ir.boundaries:
+            if b.kind != "dirichlet" or b.side != "lower":
+                continue
+            spec = self.axis_spec.get(b.axis)
+            v_text = speed.get((b.target, b.axis))
+            if spec is None or spec.kind != "one_way" or v_text is None:
+                continue
+            try:
+                v = parse(v_text, self.symbols)
+            except FormulaError:  # reported where the term is checked
+                continue
+            if v == 1:
+                continue
+            ax = self.ir.axis(b.axis)
+            at = f"{b.axis}={ax.faces[0]:g}" if ax.faces else f"the lower end of {b.axis}"
+            flux, v_text = sp.sstr(v * sp.Symbol(b.target)), sp.sstr(v)
+            self.add(
+                "warning",
+                f"renewal of '{b.target}' at {b.axis}=lower",
+                f"'at {at}: {b.target} = {b.value}' holds the density of {b.target} there, "
+                f"but {b.target} moves along '{b.axis}' at speed {v_text}, not 1: what "
+                f"enters per unit time is {v_text} times {b.value}. For a renewal (what "
+                "leaves a compartment arrives here) give the flux: "
+                f"'at {at}: {flux} = {b.value}'; otherwise the compartment loses "
+                "one amount and the field gains another. If the density is what you mean, "
+                f"write the flux it implies, 'at {at}: {flux} = ({v_text})*({b.value})', "
+                "and this warning goes.",
+            )
+
     def check_default_boundaries(self) -> None:
         """Report the defaults applied to ends without an explicit condition."""
         given = {(b.target, b.axis, b.side) for b in self.ir.boundaries}
@@ -1752,6 +1790,7 @@ def validate(ir: ModelIR, *, raise_on_error: bool = True) -> Report:
     c.check_boundaries()
     c.check_end_cycles()
     c.check_default_boundaries()
+    c.check_renewal_speed()
     c.check_inits()
     c.check_doses()
     c.check_arrivals()

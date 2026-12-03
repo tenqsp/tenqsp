@@ -77,7 +77,8 @@ from tenqsp.validate import fed_from_outside, validate, validate_values
 def _validate(ir: ModelIR, stacklevel: int = 4) -> None:
     report = validate(ir)  # raises ModelError listing every problem
     for issue in report.warnings:
-        if issue.where.startswith("extinction group"):  # these change the results
+        # these change the results: extinction groups, a renewal held as a density
+        if issue.where.startswith(("extinction group", "renewal of")):
             warnings.warn(str(issue), UserWarning, stacklevel=stacklevel)
 
 
