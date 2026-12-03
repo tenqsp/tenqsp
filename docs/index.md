@@ -49,7 +49,32 @@ times.
 - **One build, many runs.** Parameter values, dose amounts and times, and output times are
   inputs: changing them never rebuilds the model.
 - **Gradients.** Exact derivatives of the computed solution with respect to parameters and
-  dosing, through JAX, for estimation and sensitivity analysis.
+  dosing, through JAX, for estimation and sensitivity analysis; tenqsp-fit uses them to fit
+  models to data.
+
+## Fitting models to data
+
+TenQSP simulates and differentiates. Fitting is done by a companion package,
+[**tenqsp-fit**](https://tenqsp.github.io/tenqsp-fit/) (`pip install tenqsp-fit`). A fit is
+written as text after the model, the way NONMEM, Monolix and nlmixr2 users write one, or as
+the same statements in Python:
+
+```tq
+fit theoph_pop
+data "theoph.csv" with ID=Subject, TIME=Time, DV=conc
+unit ID
+doses Dose at t=0 into depot
+observe conc = DV
+estimate ka ~ lognormal(median=1.5, sdlog=0.5)
+estimate CL ~ lognormal(median=0.04, sdlog=0.5)
+error conc ~ additive(1)
+method laplace
+```
+
+It fits one experiment by least squares or maximum likelihood, a population by FOCE-I or
+SAEM, or a posterior by NUTS, all with TenQSP's exact gradients. Every fit comes with a
+diagnosis of what the data cannot determine: ridges, weakly determined quantities, several
+optima, and estimates at a bound.
 
 ## How to read this site
 
@@ -59,6 +84,7 @@ times.
 | know why a QSP model needs axes at all | [Why PDEs in QSP](start/why-pdes.md) |
 | write your own model | the [User guide](guide/index.md), one chapter per task |
 | see complete models with checks against known results | the [Tutorials](tutorials/index.md) |
+| fit a model to data | [tenqsp-fit](https://tenqsp.github.io/tenqsp-fit/), starting with its quickstarts |
 
 TenQSP was created by Dongwoo Chae, Yonsei University College of Medicine
 ([About](project/about.md)). Its code was written with AI assistance (Claude Code,
