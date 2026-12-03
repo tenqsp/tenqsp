@@ -3,6 +3,16 @@
   "about": "Problems found in released versions of TenQSP. Each entry gives the first version affected (introduced), the version that fixed it (fixed_in, null while open), whether it could change results without an error (changes_results), and the areas it touches. Read by tq.known_issues() and tq.check_updates().",
   "issues": [
     {
+      "id": "renewal-density-no-warning",
+      "title": "No warning for a renewal written as a density on an axis crossed at a speed other than 1",
+      "area": ["model"],
+      "introduced": "0.6.0",
+      "fixed_in": "0.9.3",
+      "changes_results": false,
+      "details": "`at a=0: I = k*B` on a one_way axis crossed at speed v (for example `d_t(I) = -d_a(I/tau)`) sets the density at a=0, so what enters per unit time is v*k*B while the source loses k*B: cells are made or lost at the boundary unless v is 1. TenQSP computed what was written, but said nothing. From 0.9.3 a warning names the boundary and the flux form to write instead.",
+      "workaround": "Write the renewal as a flux: `at a=0: I/tau = k*B`, or check the model with `m.explain()` and its ledger."
+    },
+    {
       "id": "native-cache-path-encoding",
       "title": "The native backend failed on Windows with a cache path outside the system's code page",
       "area": ["solver"],

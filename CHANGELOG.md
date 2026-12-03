@@ -5,6 +5,11 @@ versioning; `0.x` releases may change the API.
 
 ## [Unreleased]
 
+## [0.9.3] — 2026-12-03
+Faster native solves for batches of scenarios (as a population fit makes them), a warning
+for a renewal boundary written as a density on an axis crossed at a speed other than 1, and
+a site that presents tenqsp-fit, the companion package for fitting. Results do not change.
+
 ### Added
 - **A warning for a renewal held as a density.** `at a=0: I = k*B` on a `one_way` axis
   crossed at a speed other than 1 (an age axis on [0, 1] with `d_t(I) = -d_a(I/tau)`)
