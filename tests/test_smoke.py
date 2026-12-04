@@ -8,7 +8,7 @@ import tenqsp
 
 
 def test_version():
-    assert tenqsp.__version__ == "0.9.4"
+    assert tenqsp.__version__ == "0.9.5.dev0"
 
 
 def test_float64_enabled():
