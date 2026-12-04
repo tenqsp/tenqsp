@@ -114,6 +114,39 @@ def test_where_native_does_not_apply():
         ext.simulator(outputs=["y"]).function(scs, wrt=["r"], backend="native")
 
 
+SWITCHED = """model sw_native
+param ka=1.2, CL=4, V=30, t_on=5, fac=0.4, kin=3
+d_t(depot) = -ka*depot
+d_t(centr) = ka*depot - (CL*fac if t > t_on else CL)/V*centr + (kin if t < t_on + 2 else 0)
+observable conc = centr/V
+"""
+
+
+def test_conditions_on_time():
+    """Switch times (closed-form roots, a different one per scenario) are segment boundaries,
+    the conditions held at each segment's midpoint; the derivatives along t_on include the
+    jump where the boundary moves."""
+    sim = tq.Model.from_text(SWITCHED).simulator(outputs=["conc"], **TIGHT)
+    scs = []
+    for i, sc in enumerate(boluses()):
+        scs.append(tq.Scenario(params={**sc.params, "t_on": 4.0 + 1.5 * i}, regimen=sc.regimen,
+                               times=sc.times))  # fmt: skip
+    compare(sim, scs, wrt=["ka", "CL", "t_on", "fac", "kin"])
+
+
+@pytest.mark.slow
+def test_sampled_conditions_on_time():
+    """A condition without a closed-form root (sin(w*t) > 0): its switch times are found on a
+    grid and bisected, in JAX, as on the JAX backend; they move with w."""
+    m = tq.Model.from_text("model sw_sampled\nparam k=0.3, w=0.8, kin=2\n"
+                           "d_t(A) = (kin if sin(w*t) > 0 else 0) - k*A\nA(0) = 1\n"
+                           "observable y = A\n")  # fmt: skip
+    sim = m.simulator(outputs=["y"], **TIGHT)
+    scs = [tq.Scenario(params={"w": w}, times=tuple(np.linspace(0.5, 20, 9)))
+           for w in (0.8, 1.1, 0.5)]  # fmt: skip
+    compare(sim, scs, wrt=["k", "w", "kin"])
+
+
 @pytest.mark.slow
 def test_infusions_with_rates_and_durations():
     sim = tq.Model.from_text(PK.replace("pk_native", "pk_native_inf")).simulator(

@@ -488,11 +488,13 @@ def _bdf(t0, t1, y0, s0, th, u, TD, UD, P, t_out, ys, ss, i_out, out_before, rto
 @njit(cache=True, nogil=True, error_model="numpy")
 def run_one(theta, theta_dot, y0, y0_dot, b_time, b_time_dot, b_index, rise, rise_dot,
             i_start, i_start_dot, i_stop, i_stop_dot, i_index, i_rise, i_rise_dot,
-            t0, t1, t_out, rtol, atol, max_step, max_steps):  # fmt: skip
+            t0, t1, t_out, rtol, atol, max_step, max_steps, sw_time, sw_time_dot,
+            sw_slot):  # fmt: skip
     """One scenario, as the JAX program's segment loop without events: boluses applied at
-    the start of each segment, infusions constant on it, the sensitivities' jumps at moving
-    boundaries (``across``). Returns ys (T, n), S (T, P, n), status, most steps in a
-    segment."""
+    the start of each segment, infusions constant on it, the conditions on time evaluated
+    at its midpoint (``theta[sw_slot]``; -1: the model has none), the sensitivities' jumps
+    at moving boundaries (``across``). Returns ys (T, n), S (T, P, n), status, most steps
+    in a segment."""
     n = y0.size
     P = theta_dot.shape[0]
     T = t_out.size
@@ -502,15 +504,17 @@ def run_one(theta, theta_dot, y0, y0_dot, b_time, b_time_dot, b_index, rise, ris
     zs = np.ascontiguousarray(y0_dot).ravel().copy()
     if np.any(b_time < t0) or np.any(i_start < t0) or np.any(i_stop < i_start):
         return ys, ss.reshape(T, P, n), BAD_REGIMEN, 0
-    # boundaries: doses, infusion starts and stops, then t1
+    # boundaries: doses, infusion starts and stops, switch times, then t1
     nb = b_time.size
     ni = i_start.size
-    cands = np.concatenate((b_time, i_start, i_stop, np.array([t1])))
+    ns = sw_time.size
+    cands = np.concatenate((b_time, i_start, i_stop, sw_time, np.array([t1])))
     cand_dot = np.zeros((P, cands.size))
     for q in range(P):
         cand_dot[q, :nb] = b_time_dot[q]
         cand_dot[q, nb : nb + ni] = i_start_dot[q]
         cand_dot[q, nb + ni : nb + 2 * ni] = i_stop_dot[q]
+        cand_dot[q, nb + 2 * ni : nb + 2 * ni + ns] = sw_time_dot[q]
     i_out = 0
     most = 0
     a = t0
@@ -522,10 +526,11 @@ def run_one(theta, theta_dot, y0, y0_dot, b_time, b_time_dot, b_index, rise, ris
             z_start[b_index[k]] += rise[k]
             if first_at_t0 < 0:
                 first_at_t0 = k
+    th = _segment_theta(theta, sw_slot, a, cands, t1)
     if P:
         u0, ud0 = _inputs_at(a, cands, i_start, i_stop, i_index, i_rise, i_rise_dot, P, n, t1)
-        f_before = _fun(a, z, theta, u0)
-        f_after = _fun(a, z_start, theta, u0)
+        f_before = _fun(a, z, th, u0)
+        f_after = _fun(a, z_start, th, u0)
         for q in range(P):
             for k in range(nb):
                 if b_time[k] == a:
@@ -544,8 +549,9 @@ def run_one(theta, theta_dot, y0, y0_dot, b_time, b_time_dot, b_index, rise, ris
                 which = k
         b = min(b, t1)
         u, UD = _inputs_at(a, cands, i_start, i_stop, i_index, i_rise, i_rise_dot, P, n, t1)
+        th = _segment_theta(theta, sw_slot, a, cands, t1)
         status, i_out, y_end, s_end, steps = _bdf(
-            a, b, z, zs, theta, u, theta_dot, UD, P, t_out, ys, ss, i_out, b, rtol, atol,
+            a, b, z, zs, th, u, theta_dot, UD, P, t_out, ys, ss, i_out, b, rtol, atol,
             max_step, max_steps,
         )  # fmt: skip
         most = max(most, steps)
@@ -558,10 +564,11 @@ def run_one(theta, theta_dot, y0, y0_dot, b_time, b_time_dot, b_index, rise, ris
                 z_after[b_index[k]] += rise[k]
         zs_after = s_end.copy()
         if P:
-            f_before = _fun(b, y_end, theta, u)
+            f_before = _fun(b, y_end, th, u)
             u_a, _ = _inputs_at(b, cands, i_start, i_stop, i_index, i_rise, i_rise_dot, P, n,
                                 t1)  # fmt: skip
-            f_after = _fun(b, z_after, theta, u_a)
+            th_a = _segment_theta(theta, sw_slot, b, cands, t1) if b < t1 else th
+            f_after = _fun(b, z_after, th_a, u_a)
             for q in range(P):
                 for k in range(nb):
                     if b_time[k] == b:
@@ -584,7 +591,8 @@ def run_one(theta, theta_dot, y0, y0_dot, b_time, b_time_dot, b_index, rise, ris
 @njit(cache=True, nogil=True, error_model="numpy")
 def run_many(lo, hi, theta, theta_dot, y0, y0_dot, b_time, b_time_dot, b_index, rise,
              rise_dot, i_start, i_start_dot, i_stop, i_stop_dot, i_index, i_rise, i_rise_dot,
-             t0, t1, t_out, rtol, atol, max_step, max_steps, YS, SS, st, mo):  # fmt: skip
+             t0, t1, t_out, rtol, atol, max_step, max_steps, sw_time, sw_time_dot, sw_slot,
+             YS, SS, st, mo):  # fmt: skip
     """Scenarios ``lo`` to ``hi`` of a batch (every input with a leading scenario axis), each
     as ``run_one``, into ``YS``, ``SS``, ``st`` and ``mo``: one call from Python for many
     scenarios."""
@@ -593,7 +601,7 @@ def run_many(lo, hi, theta, theta_dot, y0, y0_dot, b_time, b_time_dot, b_index, 
             theta[j], theta_dot[j], y0[j], y0_dot[j], b_time[j], b_time_dot[j], b_index[j],
             rise[j], rise_dot[j], i_start[j], i_start_dot[j], i_stop[j], i_stop_dot[j],
             i_index[j], i_rise[j], i_rise_dot[j], t0[j], t1[j], t_out[j], rtol[j], atol[j],
-            max_step[j], max_steps[j],
+            max_step[j], max_steps[j], sw_time[j], sw_time_dot[j], sw_slot[j],
         )  # fmt: skip
         YS[j] = ys
         SS[j] = ss
@@ -618,3 +626,18 @@ def _inputs_at(a, cands, i_start, i_stop, i_index, i_rise, i_rise_dot, P, n, t1)
             for q in range(P):
                 UD[q, i_index[k]] += i_rise_dot[q, k]
     return u, UD
+
+
+@njit(cache=True, error_model="numpy")
+def _segment_theta(theta, sw_slot, a, cands, t1):
+    """theta on the segment starting at ``a``: the conditions on time held at its midpoint
+    (``theta[sw_slot]``, as the JAX program; -1: the model has none)."""
+    if sw_slot < 0:
+        return theta
+    b = np.inf
+    for k in range(cands.size):
+        if cands[k] > a and cands[k] < b:
+            b = cands[k]
+    th = theta.copy()
+    th[sw_slot] = 0.5 * (a + min(b, t1))
+    return th

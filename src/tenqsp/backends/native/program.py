@@ -73,8 +73,6 @@ def unsupported(cm, derivatives) -> str | None:
         return "reverse derivatives (the native backend carries forward sensitivities)"
     if cm.extinction_groups or cm.switch_events:
         return "the model has events (an extinction threshold or a condition on its state)"
-    if cm.plan.switch_slot is not None:
-        return "the model has conditions on time"
     if cm.floor_slots:
         return "the model has noise floors"
     if jb.tier(cm) == "sparse":
@@ -186,6 +184,7 @@ def native_sens_program(cm, model_doses: bool, outputs, p: int):
     outputs_of = gr._outputs_of(cm, outputs)
     n = cm.n_states
     geom = cm.geom
+    slot = cm.plan.switch_slot  # conditions on time: their switch times are boundaries
     P = p  # the directions the solve carries: none without derivatives (it skips them)
 
     def prepared(x, data):
@@ -198,6 +197,11 @@ def native_sens_program(cm, model_doses: bool, outputs, p: int):
             return {k: a[k] for k in gr._REGIMEN if a[k] is not None}
 
         def inputs(theta, b_time, b_amount, i_start, i_stop, i_rate):
+            if slot is None:
+                sw, over = jnp.full((1,), jnp.inf), jnp.bool_(False)
+            else:  # they move with theta
+                cap = args["sw_capacity"].shape[0]
+                sw, over = cm.switch_times_jax(theta, args["t0"], args["t1"], cap, overflow=True)
             measure = cm._measure_impl(theta, geom)
             if model_doses:
                 k = b_time.shape[0]
@@ -210,7 +214,7 @@ def native_sens_program(cm, model_doses: bool, outputs, p: int):
             y0 = cm._y0_impl(theta, geom)
             if args.get("y_start") is not None:
                 y0 = jnp.where(jnp.isnan(args["y_start"]), y0, args["y_start"])
-            return (theta, b_time, i_start, i_stop, rise, i_rise, y0), bad
+            return (theta, b_time, i_start, i_stop, rise, i_rise, y0, sw), (bad, over)
 
         b_amount = args["b_amount"] if args["b_amount"] is not None else jnp.zeros_like(
             args["b_time"])  # fmt: skip
@@ -229,20 +233,23 @@ def native_sens_program(cm, model_doses: bool, outputs, p: int):
                 lambda tg: jax.jvp(inputs, primals, tg, has_aux=True), out_axes=(None, 0, None)
             )(tang)
             dgot = tuple(jnp.where(jnp.isfinite(d), d, 0.0) for d in dgot)
+            if slot is not None:  # set per segment by the solver: not moved here
+                dgot = (dgot[0].at[:, slot].set(0.0),) + dgot[1:]
         else:
             got, bad = inputs(*primals)
             dgot = tuple(jnp.zeros((0,) + v.shape) for v in got)
         return args, got, dgot, bad, size
 
     def solve(x, data):
-        args, got, dgot, bad, size = prepared(x, data)
-        theta, b_time, i_start, i_stop, rise, i_rise, y0 = got
-        dth, db, dis, dist, drise, dirise, dy0 = dgot
+        args, got, dgot, (bad, over), size = prepared(x, data)
+        theta, b_time, i_start, i_stop, rise, i_rise, y0, sw = got
+        dth, db, dis, dist, drise, dirise, dy0, dsw = dgot
         T = args["t_out"].shape[0]
         ins = (
             theta, dth, y0, dy0, b_time, db, args["b_index"], rise, drise, i_start, dis,
             i_stop, dist, args["i_index"], i_rise, dirise, args["t0"], args["t1"],
             args["t_out"], args["rtol"], args["atol"][:n], args["max_step"], args["max_steps"],
+            sw, dsw, jnp.asarray(-1 if slot is None else slot),
         )  # fmt: skip
         ins = tuple(jnp.asarray(a) for a in ins)
         layout = tuple(a.shape for a in ins)  # unpacked by _host
@@ -260,7 +267,7 @@ def native_sens_program(cm, model_doses: bool, outputs, p: int):
         ys, S, status, most = jax.pure_callback(
             _host(mod, layout), shapes, *packed, vmap_method="broadcast_all"
         )
-        status = jnp.where(bad, jb.BAD_ARRIVAL, status)
+        status = jnp.where(bad, jb.BAD_ARRIVAL, jnp.where(over, jb.SWITCH_CAPACITY, status))
         real = jnp.isfinite(data["t_out"])
         S = S / size[None, :, None] if p else S
         S = jnp.where(real[:, None, None], S, 0.0)
@@ -308,7 +315,7 @@ def _pool():
 
 
 # the inputs of ``run_one`` (theta, its derivatives, y0, ..., max_steps) that are integers
-_INTS = (6, 13, 22)  # b_index, i_index, max_steps
+_INTS = (6, 13, 22, 25)  # b_index, i_index, max_steps, sw_slot
 
 
 def _host(mod, layout):

@@ -308,8 +308,9 @@ computation with TenQSP's BDF compiled by numba instead of XLA (install with
 operations, each with a fixed cost. The two backends take the same steps up to round-off, so
 results agree closely; `fs.backend` says which one ran. The first build of a model compiles
 its native solver (seconds to a minute, cached on disk: later builds load it). It covers
-forward and no derivatives, and models without events or conditions on time; elsewhere it is
-refused, with the reason, and the JAX backend runs.
+forward and no derivatives, conditions on time (their switch times are segment boundaries,
+as on the JAX backend, and move with the parameters), and models without events or noise
+floors; elsewhere it is refused, with the reason, and the JAX backend runs.
 
 ```python
 fn = sim.function(subjects, wrt=["CL", "V"], backend="native")
