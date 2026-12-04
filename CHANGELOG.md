@@ -5,6 +5,11 @@ versioning; `0.x` releases may change the API.
 
 ## [Unreleased]
 
+## [0.9.4] — 2026-12-04
+Models with a condition on time now run on the native backend, so tenqsp-fit's fits with
+variability between occasions run natively too (an example with 40 subjects: FOCE-I 68 s
+instead of 380 s, SAEM 139 s instead of 2360 s). Results do not change.
+
 ### Added
 - **Conditions on time on the native backend.** A model with a condition on time
   (`kin if t < t_stop else 0`, `sin(w*t) > 0`) ran only on the JAX backend; the native
