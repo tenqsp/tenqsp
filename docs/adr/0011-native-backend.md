@@ -40,8 +40,10 @@ program also takes seconds for every fit.
    segment starts, infusions constant on a segment, the jumps of the derivatives where a
    boundary moves, output times at the end after its doses): the same predictor, Newton
    iteration, sensitivity corrector, error scale, order and step choice, so the two backends
-   take the same steps up to round-off. Not ported: events, conditions on time, noise floors,
-   the step record (reverse derivatives), stacked units, the sparse tier.
+   take the same steps up to round-off. Not ported: events, noise floors, the step record
+   (reverse derivatives), stacked units, the sparse tier. (Conditions on time were ported
+   later: their switch times, computed in JAX with their derivatives, are segment boundaries
+   in the native loop, which holds the segment's midpoint in theta as the JAX program does.)
 4. **What stays in JAX:** laying out a scenario's inputs from `x`, the model's doses, lag and
    bioavailability, the initial state and their derivatives along each entry of `x`, and the
    outputs read from the states. The solve is a `jax.pure_callback` inside a
@@ -72,5 +74,5 @@ derivatives within 1e-11, on the tests' models.
 
 - A first fit of a model compiles its native solver (tens of seconds); later fits load it.
 - Results agree with the JAX backend to round-off, not bit for bit.
-- Not yet native: models with events or conditions on time, reverse derivatives, the sparse
-  tier; they stay on the JAX backend.
+- Not yet native: models with events or noise floors, reverse derivatives, the sparse tier;
+  they stay on the JAX backend.

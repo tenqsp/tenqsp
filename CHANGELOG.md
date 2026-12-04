@@ -5,6 +5,15 @@ versioning; `0.x` releases may change the API.
 
 ## [Unreleased]
 
+### Added
+- **Conditions on time on the native backend.** A model with a condition on time
+  (`kin if t < t_stop else 0`, `sin(w*t) > 0`) ran only on the JAX backend; the native
+  backend now takes it, as the JAX program does: the switch times are segment boundaries
+  (closed-form roots, or sign changes located on a grid), the condition is held at each
+  segment's midpoint, and the derivatives jump where a switch time moves with the
+  parameters. Values, steps and derivatives agree with the JAX backend. This includes the
+  models tenqsp-fit builds for variability between occasions, whose fits now run natively.
+
 ## [0.9.3] — 2026-12-03
 Faster native solves for batches of scenarios (as a population fit makes them), a warning
 for a renewal boundary written as a density on an axis crossed at a speed other than 1, and
