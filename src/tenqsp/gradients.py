@@ -234,10 +234,14 @@ class FunctionBatch:
             names = n_i
             resolved.append(where)
         self.names = names
+        if any("before" in run.args for run, _ in runs):  # one layout for every scenario
+            for run, _ in runs:
+                if "before" not in run.args:
+                    run.args["before"] = jnp.zeros(run.args["t_out"].shape[0], dtype=bool)
         sizes = {  # b_amount is None with the model's own doses (amounts from its formulas)
             k: max(run.args[k].shape[0] for run, _ in runs)
             for k in _PADDED
-            if runs[0][0].args[k] is not None
+            if runs[0][0].args.get(k) is not None
         }
         for run, _ in runs:
             _pad_run(run, sizes)
@@ -397,15 +401,15 @@ class FunctionBatch:
 
 
 # padded across a batch (jax_backend._prepare's slot layout): name -> padding value
-_PADDED = ("t_out", "b_time", "b_index", "b_amount", "i_start", "i_stop", "i_index", "i_rate",
-           "sw_capacity")  # fmt: skip
+_PADDED = ("t_out", "before", "b_time", "b_index", "b_amount", "i_start", "i_stop", "i_index",
+           "i_rate", "sw_capacity")  # fmt: skip
 _PAD_VALUE = {"t_out": np.inf, "b_time": np.inf, "i_start": np.inf, "i_stop": np.inf}
 
 
 def _pad_run(run, sizes) -> None:
     """Pad a run's slots to ``sizes`` (more slots of the kind the solver never reaches)."""
     for k, n in sizes.items():
-        a = run.args[k]
+        a = run.args.get(k)
         if a is None or a.shape[0] == n:
             continue
         fill = jnp.full((n - a.shape[0], *a.shape[1:]), _PAD_VALUE.get(k, 0), dtype=a.dtype)
@@ -483,7 +487,7 @@ def _run_of(sim, cm, sc):
     run = jb._prepare(
         cm,
         (t0, sc.times[-1]),
-        np.asarray(sc.times),
+        list(sc.times),  # (a list: keeps tq.before marks)
         sc.params or None,
         None,
         "BDF",
@@ -494,6 +498,7 @@ def _run_of(sim, cm, sc):
         regimen,
         sc.initial_vector(cm),
         max_steps=options.get("max_steps", 100_000),
+        at_dose=options.get("at_dose", "after"),
     )
     return run, regimen
 
@@ -543,6 +548,8 @@ def _why_not_stacked(cm, derivatives, runs, units: int) -> str | None:
         return why
     if derivatives == "reverse":
         return "reverse derivatives (the replay of a stacked run is not available)"
+    if any("before" in run.args for run, _ in runs):
+        return "outputs read before a dose (at_dose, tq.before)"
     if len({float(run.args["t0"]) for run, _ in runs}) > 1:
         return "the scenarios start at different times"
     times = [
@@ -915,6 +922,8 @@ def _data(run, where, regimen) -> dict:
         "t0": jnp.asarray(a["t0"], dtype=jnp.float64),
         "t1": jnp.asarray(a["t1"], dtype=jnp.float64),
         "t_out": a["t_out"],
+        # outputs read before the doses at their time (at_dose, tq.before)
+        "before": a.get("before", jnp.zeros(a["t_out"].shape[0], dtype=bool)),
         "b_time": a["b_time"],
         "b_index": a["b_index"],
         "b_amount": a["b_amount"] if a["b_amount"] is not None else jnp.zeros(0),
@@ -980,6 +989,7 @@ def _inputs(x, data, model_doses):
         "t0": data["t0"],
         "t1": data["t1"],
         "t_out": data["t_out"],
+        "before": data["before"],
         "b_time": moved["b_time"],
         "b_index": data["b_index"],
         "b_amount": None if model_doses else moved["b_amount"],
@@ -1041,6 +1051,7 @@ def _function_program(cm, model_doses: bool, capacity: int, outputs):
             rate,
             args["sw_capacity"],
             args["y_start"],
+            before=args["before"],
         )
         # NaN values and NaN derivatives (the second term: a run that failed before its
         # first step replays nothing, so its outputs would not depend on x at all)

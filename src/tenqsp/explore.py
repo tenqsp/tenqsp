@@ -220,7 +220,13 @@ def batch(sim, scenarios, *, times=None, n_jobs: int = 1) -> BatchResult:
     for s in scenarios:
         if s.times is None:
             raise ValueError("Give the output times: times=[...] in batch() or in each scenario.")
-    first = np.asarray(scenarios[0].times)
+    if sim.options.get("at_dose", "after") == "both":
+        raise ValueError(
+            "A batch needs one row per output time, but at_dose='both' gives two at each dose "
+            "time. Mark single times with tq.before(...) in times, or run the scenarios one by "
+            "one with sim(...)."
+        )
+    first = np.asarray(scenarios[0].times, dtype=np.float64)
     for s in scenarios:
         if len(s.times) != len(first):
             raise ValueError(
@@ -542,7 +548,8 @@ def pre_run(sim, scenario=None, *, until="steady", t_max: float = 1e6) -> PreRun
 
 
 def _solve(sim, cm, sc, a, b, regimen, start):
-    opts = {k: v for k, v in sim.options.items()}
+    # (a pre-run's end state is after the doses there, whatever at_dose)
+    opts = {k: v for k, v in sim.options.items() if k != "at_dose"}
     return sim.model.solve(
         (a, b),
         times=[b],
@@ -560,7 +567,7 @@ def _solve_at(sim, sc, a, b, regimen, start, times):
         params=sc.params or None,
         regimen=regimen,
         initial=start,
-        **dict(sim.options),
+        **{k: v for k, v in sim.options.items() if k != "at_dose"},
     )
 
 

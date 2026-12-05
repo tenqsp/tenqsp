@@ -184,6 +184,7 @@ def replay(
         slots("i_rate", infusion_rates, 0.0),
         a["sw_capacity"],
         a.get("y_start"),
+        before=a.get("before"),
     )
     return ys[: rec.run.t_out.size]
 
@@ -235,6 +236,7 @@ def _replay_program(cm: CompiledModel, model_doses: bool):
         i_rate,
         sw_capacity,
         y_start=None,
+        before=None,
     ):
         measure = cm._measure_impl(theta, geom)
         if model_doses:  # as the program: the model's doses are formulas of theta
@@ -531,6 +533,8 @@ def _replay_program(cm: CompiledModel, model_doses: bool):
             return jnp.where(out_step[j] >= 0, inside, z_final)
 
         ys = jax.vmap(output)(jnp.arange(t_out.shape[0]))
+        if before is not None:  # rows at the start read before its doses: the initial values
+            ys = jnp.where((before & (t_out == t0))[:, None], y0, ys)
         if not AP:
             return ys, None
         # the theta in force at each output: its step's, or the run's last (at the end)

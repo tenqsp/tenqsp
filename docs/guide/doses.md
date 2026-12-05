@@ -369,6 +369,45 @@ More about lags and F:
 
     arrives as 20 into `C[phage=a]` and 5 into `C[phage=b]`. A lag is one number per place.
 
+## Before or after a dose: `at_dose` and `tq.before`
+
+An output at a dose time shows the state just **after** the doses there (the peak). For the
+trough, the value just before, give the run option `at_dose`, or mark single times:
+
+```python
+import tenqsp as tq
+
+pk = tq.Model.from_text("""
+model pk
+param k=0.1, D=100
+d_t(A) = -k*A
+dose A at t=0: D
+dose A at t=12: D
+""")
+s = pk.solve((0, 24), times=[0, 12, 24], at_dose="both")
+print(s.t)       # [ 0.  0. 12. 12. 24.]: two rows at each dose time
+print(s["A"])    # [  0. 100.  30.12 130.12  39.19]: before, after, before, after, (no dose)
+
+s = pk.solve((0, 24), times=[0, tq.before(12), 12, 24])
+print(s["A"])    # [100.  30.12 130.12  39.19]: the trough and the peak at 12
+```
+
+- `at_dose="after"` (default): every output after the doses at its time.
+- `at_dose="before"`: every output before them (at a time with no dose, the same value).
+- `at_dose="both"`: two rows at each dose time on the grid, before then after; `sol.t`
+  repeats the time. For whole grids such as `np.arange(0, 24, 0.1)`.
+- `tq.before(t)` in `times`: that time before the doses there, whatever `at_dose` says;
+  list it before the plain time when you want both.
+
+The value before is exact: the state where the solver arrives at the dose, before the dose
+is added, not a time shifted a little earlier. A time within about 1e-9 (relative) of a
+dose time counts as the dose time, so a grid built by adding steps does not miss a dose.
+The dose time is when the dose arrives (after a [lag](#lag-time-and-bioavailability)). The
+ledger books a dose only from its rows after it. `at_dose` is a simulator option too
+(`m.simulator(outputs=..., at_dose="before")`), and derivatives (`sim.function`) follow it
+on every backend. A batch takes `tq.before` marks and `at_dose="before"`, but not `"both"`
+(it needs one row per output time); pre-runs end after the doses at their end.
+
 ## What was given: `sol.doses` and `sol.infusions`
 
 Every solution lists the doses as they arrived, lags and F applied:

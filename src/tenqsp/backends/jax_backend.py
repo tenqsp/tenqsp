@@ -57,6 +57,7 @@ from tenqsp.backends.scipy_backend import (
 )
 from tenqsp.compile import CompiledModel
 from tenqsp.ledger import build_ledger
+from tenqsp.regimen import check_at_dose, marked_times, output_rows
 
 
 def slots(k: int) -> int:
@@ -122,6 +123,7 @@ def solve(
     regimen=None,
     initial=None,
     max_steps: int = 100_000,
+    at_dose: str = "after",
 ):
     """Integrate with the JAX BDF. Same arguments and result as
     ``solve``, plus ``max_steps`` (per segment). There is
@@ -133,12 +135,13 @@ def solve(
         sol = scipy_solve(
             cm, t_span, times=times, params=params, theta=theta, method=method, rtol=rtol,
             atol=atol, max_step=max_step, ledger=ledger, regimen=regimen, initial=initial,
+            at_dose=at_dose,
         )  # fmt: skip
         sol.options["backend"] = "jax"
         return sol
     run = _prepare(
         cm, t_span, times, params, theta, method, rtol, atol, max_step, ledger, regimen, initial,
-        max_steps=max_steps,
+        max_steps=max_steps, at_dose=at_dose,
     )  # fmt: skip
     t0, t1, t_out, n, th = run.t0, run.t1, run.t_out, run.n, run.th
     infusions, atol_states, y_initial = run.infusions, run.atol_states, run.y_initial
@@ -188,9 +191,23 @@ def solve(
             if td + lag[i] <= t1
         ]
         book = build_ledger(
-            cm, t_out, Y, Z[:, n:], th, y_initial, given, t0, removed, infused, jumps, path
+            cm,
+            t_out,
+            Y,
+            Z[:, n:],
+            th,
+            y_initial,
+            given,
+            t0,
+            removed,
+            infused,
+            jumps,
+            path,
+            before=run.out_before,
         )
-    sol = _solution(cm, t_out, Y, th, "BDF (JAX)", stats, [], book, extinctions, fired, path)
+    sol = _solution(
+        cm, t_out, Y, th, "BDF (JAX)", stats, [], book, extinctions, fired, path, run.out_before
+    )
     sol.doses = doses
     sol.infusions = [(float(a), float(b), tg, float(r * f)) for a, b, tg, r, f in infused]
     user_atol = float(atol_states) if atol_states.ndim == 0 else atol_states.copy()
@@ -245,7 +262,7 @@ class _Run:
 
 def _prepare(
     cm, t_span, times, params, theta, method, rtol, atol, max_step, ledger, regimen, initial=None,
-    max_steps: int = 100_000,
+    max_steps: int = 100_000, at_dose: str = "after",
 ):  # fmt: skip
     """Check the arguments and lay them out in slots for the program (shared by
     ``solve``, ``record`` and the replay). ``initial``: the starting state (one
@@ -269,9 +286,13 @@ def _prepare(
     if regimen is None and cm.dose_parts:
         cm.dose_amounts(th)  # raises for a dose that is not finite (a shape off its axis)
     lag, frac = cm.arrival(th)  # raises for a lag or bioavailability below 0
-    t_out = np.linspace(t0, t1, 201) if times is None else np.asarray(times, dtype=np.float64)
-    if t_out.ndim != 1 or t_out.size == 0:
-        raise ValueError("times must be a non-empty list of numbers.")
+    if times is None:
+        t_out, before_req = np.linspace(t0, t1, 201), np.zeros(201, dtype=bool)
+    else:
+        if np.ndim(times) != 1 or np.size(times) == 0:
+            raise ValueError("times must be a non-empty list of numbers.")
+        t_out, before_req = marked_times(times)
+    check_at_dose(at_dose)
     if np.any(np.diff(t_out) < 0):
         raise ValueError("times must be in increasing order.")
     if t_out[0] < t0 or t_out[-1] > t1:
@@ -325,6 +346,9 @@ def _prepare(
                 f"An infusion into '{tg}' starts at t = {ts:g}, before the start t = {t0:g}."
             )
 
+    # the output rows: before or after the doses at a dose time (``at_dose``, tq.before)
+    arrival = b_time + lag[b_index] if len(b_time) else np.zeros(0)
+    t_out, out_before = output_rows(t_out, before_req, at_dose, arrival[arrival <= t1])
     K, M, T = slots(len(b_time)), slots(len(infusions)), slots(t_out.size)
     # switch times of sampled conditions on time: as many slots as the host finds (+ room)
     sw_slots = slots(cm.switch_times(th, (t0, t1)).size) if cm.switch_sampled else 1
@@ -347,6 +371,8 @@ def _prepare(
         max_step=float(max_step),
         max_steps=jnp.asarray(int(max_steps), dtype=jnp.int64),  # an input: no new compile
     )
+    if out_before.any():  # (none: the program as without, no new compile)
+        args["before"] = jnp.asarray(pad(out_before, T, False).astype(bool))
     y_initial = np.asarray(cm.initial_state(th), dtype=np.float64)
     if initial is not None:
         start = np.asarray(initial, dtype=np.float64)
@@ -365,6 +391,7 @@ def _prepare(
         b_target=b_target, infusions=infusions, atol_states=atol_states, args=args,
         y_initial=y_initial, model_doses=regimen is None, lag=lag, frac=frac,
         b_event=b_event, b_share=b_share, i_event=i_event, i_share=i_share,
+        out_before=out_before,
     )  # fmt: skip
 
 
@@ -557,6 +584,7 @@ def _program(
         max_steps,
         y_start=None,
         dot=None,
+        before=None,
     ):
         n_all = atol.shape[0]
 
@@ -995,6 +1023,7 @@ def _program(
                 ys=s["ys"],
                 i_out=s["i_out"],
                 out_before=b,
+                out_at_end=before,
                 events=events if (E or G or NA) else None,
                 event_dir=event_dir if (E or G or NA) else None,
                 record=s["steps"] if record else None,
@@ -1333,6 +1362,13 @@ def _program(
         last = (t_out == t1)[:, None] & (jnp.arange(t_out.shape[0]) >= s["i_out"])[:, None]
         z_last = jnp.concatenate([s["z"], s["zs"].reshape(-1)]) if P else s["z"]
         ys = jnp.where(last, z_last, s["ys"])
+        if before is not None:  # rows at the start read before its doses: the initial values
+            first = (before & (t_out == t0))[:, None]
+            z_first = z
+            if P:
+                y0s = jnp.concatenate([y0_dot, jnp.zeros(y0_dot.shape[:-1] + (n_all - n,))], -1)
+                z_first = jnp.concatenate([z, y0s.reshape(-1)])
+            ys = jnp.where(first, z_first, ys)
         if NE and cm.assigned_params:  # theta in force at each output (parameters events set)
             s["ths"] = jnp.where(last, s["theta"], s["ths"])
             if P:

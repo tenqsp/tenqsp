@@ -5,6 +5,14 @@ versioning; `0.x` releases may change the API.
 
 ## [Unreleased]
 
+### Added
+- **Outputs just before a dose.** `at_dose="before"` (every output before the doses at its
+  time) or `"both"` (two rows at each dose time, the trough then the peak), as a run or
+  simulator option, and `tq.before(12)` to mark single times in `times`. Exact (the state
+  where the solver arrives at the dose), on the scipy, JAX and native backends, with
+  derivatives; a grid time within about 1e-9 of a dose time counts as the dose time.
+  [Doses and regimens](https://tenqsp.github.io/tenqsp/guide/doses/#before-or-after-a-dose-at_dose-and-tqbefore).
+
 ## [0.9.5] — 2026-12-05
 Events triggered by the model's state: a dose, a switch or a jump when a level is reached,
 that stays (Tutorial 13). Also fixes derivatives that failed just after a bolus into an
