@@ -17,7 +17,9 @@ versioning; `0.x` releases may change the API.
   ledger books each jump. Scipy and JAX backends, with the same results; derivatives exact
   to first order, forward and reverse. The native backend and stacked batches refuse a
   model with events. [Events](https://tenqsp.github.io/tenqsp/guide/events/), ADR 0012.
-  Model files are now version 0.13; older files load unchanged.
+  Model files are now version 0.13; older files load unchanged. Simulator outputs
+  (`sim.function`, `sim.batch`) that read a parameter set by events follow it over time,
+  with derivatives.
 
 ### Changed
 - An output requested at an event's time (an extinction, a switch) shows the state just

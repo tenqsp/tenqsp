@@ -1,7 +1,7 @@
 # ADR 0012 — Events triggered by the model's state (`when …:` blocks)
 
-- **Status:** Proposed, 2026-12-05. The notation was agreed with the project lead the same
-  day (`when …:`, `event name when …:`, `once`); the rest is for acceptance with this branch.
+- **Status:** Accepted by the project lead, 2026-12-05 (notation agreed the same day;
+  merged in PR #63).
 - **Related:** ADR 0005 decisions 24–25 (extinction groups, conditions on a boundary),
   ADR 0006 (conditionals), ADR 0009 (the differentiable backend), ADR 0011 (native).
 - **Design note:** `docs/design/state_events.md`.

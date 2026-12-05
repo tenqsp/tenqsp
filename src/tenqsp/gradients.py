@@ -1023,7 +1023,7 @@ def _function_program(cm, model_doses: bool, capacity: int, outputs):
         full = (out["n_steps"] > capacity) | (out["segments"] > capacity)
         status = jnp.where(out["status"] != OK, out["status"], jnp.where(full, RECORD_FULL, OK))
         # 2. its replay, whose arithmetic carries the derivatives
-        ys = replay_program(
+        ys, th_rows = replay_program(
             theta,
             out["steps"],
             out["segs"],
@@ -1046,7 +1046,7 @@ def _function_program(cm, model_doses: bool, capacity: int, outputs):
         # first step replays nothing, so its outputs would not depend on x at all)
         bad = jnp.where(status == OK, 0.0, jnp.nan)
         ys = ys * jnp.where(status == OK, 1.0, jnp.nan) + bad * jnp.sum(x)
-        return outputs_of(theta, ys, data["t_out"]), status, out["most_steps"]
+        return outputs_of(theta, ys, data["t_out"], th_rows), status, out["most_steps"]
 
     jitted = jax.jit(impl)
     cm._lazy[key] = jitted
@@ -1100,12 +1100,18 @@ def _sens_program(cm, model_doses: bool, outputs, p: int):
         real = jnp.isfinite(data["t_out"])
         S = jnp.where(real[:, None, None], S, 0.0)
         y = jnp.where(real[:, None], ys[:, :n], ys[0, :n])  # (and the outputs read from them)
-        return y, S, out["status"], out["most_steps"]
+        if "ths" in out:  # parameters events set, at each output, with their derivatives
+            th = jnp.where(real[:, None], out["ths"], out["ths"][0])
+            THD = out["thds"] / size[None, :, None]
+            THD = jnp.where(real[:, None, None] & jnp.isfinite(THD), THD, 0.0)
+        else:
+            th, THD = jnp.zeros((ys.shape[0], 0)), jnp.zeros((ys.shape[0], p, 0))
+        return y, S, th, THD, out["status"], out["most_steps"]
 
     @jax.custom_jvp
     def states(x, data):
-        ys, _, status, most = solve(x, data)
-        return ys, status, most
+        ys, _, th, _, status, most = solve(x, data)
+        return ys, th, status, most
 
     @states.defjvp
     def states_jvp(primals, tangents):
@@ -1116,18 +1122,20 @@ def _sens_program(cm, model_doses: bool, outputs, p: int):
             x = jax_order.refuse(x, jax_order.THROUGH_EVENTS)
         elif jb.tier(cm) == "sparse":
             x = jax_order.refuse(x, _SPARSE_SECOND)
-        ys, S, status, most = solve(x, data)
+        ys, S, th, THD, status, most = solve(x, data)
         S = jax_order.forward_only(S, _FORWARD_SECOND)
         dys = jnp.einsum("tpn,p->tn", S, tangents[0])
+        dth = jnp.einsum("tpk,p->tk", THD, tangents[0])
         none = lambda a: np.zeros(a.shape, dtype=jax.dtypes.float0)  # noqa: E731 - counts
-        return (ys, status, most), (dys, none(status), none(most))
+        return (ys, th, status, most), (dys, dth, none(status), none(most))
 
     def impl(x, data):
-        ys, status, most = states(x, data)
+        ys, th, status, most = states(x, data)
         args, _ = _inputs(x, data, model_doses)  # theta with x's derivatives, for outputs
         bad = jnp.where(status == OK, 0.0, jnp.nan)
         ys = ys * jnp.where(status == OK, 1.0, jnp.nan) + bad * jnp.sum(x)
-        return outputs_of(args["theta"], ys, data["t_out"]), status, most
+        th_rows = th if cm.assigned_params else None
+        return outputs_of(args["theta"], ys, data["t_out"], th_rows), status, most
 
     jitted = jax.jit(impl)
     cm._lazy[key] = jitted
@@ -1141,11 +1149,16 @@ def _outputs_of(cm, outputs):
     out_slots = [i for i in (cm.plan.switch_slot,) if i is not None] + list(cm.floor_slots)
     frame = cm.plan.frame
     states = set(cm.layout.names)
-    if cm.assigned_params:
-        _refuse_event_parameters(cm, outputs)
+    # the theta entries events set (their values over time: ``th_rows``)
+    assigned = np.array(
+        sorted({a[2] for e in cm.events for a in e.assign if a[0] == "param"}), dtype=np.int64
+    )
 
-    def outputs_of(theta, ys, t_out):
+    def outputs_of(theta, ys, t_out, th_rows=None):
         th_out = theta.at[jnp.asarray(out_slots, dtype=jnp.int64)].set(jnp.nan)
+        if th_rows is not None and assigned.size:  # one theta per output time
+            th_out = jnp.broadcast_to(th_out, (ys.shape[0], th_out.shape[0]))
+            th_out = th_out.at[:, assigned].set(th_rows[:, assigned])
         result = {}
         unpacked = jax.vmap(cm.layout.unpack)(ys)
         obs = None
@@ -1155,40 +1168,18 @@ def _outputs_of(cm, outputs):
                 continue
             if obs is None:  # padded times (+inf) as the first: 0 x NaN in reverse mode
                 t_safe = jnp.where(jnp.isfinite(t_out), t_out, t_out[0])
-                obs = jax.vmap(lambda t, y: cm._obs_impl(t, y, th_out, geom))(t_safe, ys)
+                if th_out.ndim == 2:
+                    obs = jax.vmap(lambda t, y, th: cm._obs_impl(t, y, th, geom))(
+                        t_safe, ys, th_out
+                    )
+                else:
+                    obs = jax.vmap(lambda t, y: cm._obs_impl(t, y, th_out, geom))(t_safe, ys)
             v = obs[name]
             keep = [a for a, k in zip(frame.axes, v.shape[1:], strict=True) if k > 1]
             result[name] = v.reshape((v.shape[0], *(frame.sizes[a] for a in keep)))
         return result
 
     return outputs_of
-
-
-def _refuse_event_parameters(cm, outputs):
-    """An observable that reads a parameter set by events: these outputs read theta at the
-    start of the run, so it would show the starting value. Refused (``solve`` has it)."""
-    import re
-
-    formulas = {d.name: d.expr for d in cm.ir.definitions}
-    formulas.update({o.name: o.expr for o in cm.ir.observables})
-    for name in outputs:
-        if name not in formulas or name in cm.layout.names:
-            continue
-        seen, todo = set(), [name]
-        while todo:
-            n = todo.pop()
-            if n in seen:
-                continue
-            seen.add(n)
-            if n in formulas:
-                todo.extend(re.findall(r"[A-Za-z_]\w*", formulas[n]))
-        hit = sorted(seen & cm.assigned_params)
-        if hit:
-            raise NotImplementedError(
-                f"Output '{name}' reads {', '.join(repr(h) for h in hit)}, set by events; "
-                "outputs of a simulator do not yet follow parameters that events change. "
-                "Use model.solve (sol[...]) for it, or an output that reads states only."
-            )
 
 
 @jax.custom_jvp
@@ -1220,7 +1211,8 @@ def _forward_program(cm, model_doses: bool, outputs):
         out = run_program(**args)
         status = out["status"]
         ys = out["ys"] * jnp.where(status == OK, 1.0, jnp.nan)
-        return outputs_of(args["theta"], ys, data["t_out"]), status, out["most_steps"]
+        th_rows = out.get("ths")  # parameters events set, at each output time
+        return outputs_of(args["theta"], ys, data["t_out"], th_rows), status, out["most_steps"]
 
     jitted = jax.jit(impl)
     cm._lazy[key] = jitted
