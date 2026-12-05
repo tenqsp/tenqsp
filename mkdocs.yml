@@ -105,6 +105,7 @@ nav:
       - 10 Biofilm penetration: tutorials/10_biofilm_penetration.ipynb
       - 11 Phage plaque fronts: tutorials/11_phage_plaque_fronts.ipynb
       - 12 Drug tolerance continuum: tutorials/12_drug_tolerance_continuum.ipynb
+      - 13 Events: tutorials/13_events.ipynb
   - Reference:
       - Notation: reference/notation.md
       - Python API:
