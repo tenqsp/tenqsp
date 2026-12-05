@@ -447,6 +447,7 @@ ENDLESS_EVENTS = 10  # events triggering each other at one instant, more than MA
 TOO_MANY_FIRINGS = 11  # more event firings than EVENT_RECORDS
 EVENT_RECORDS = 1024  # event firings recorded per run (time, event, amounts added, theta)
 MAX_ROUNDS = 100  # as the scipy backend
+REPLAY_ROUNDS = 8  # rounds of events at one instant the record keeps (for the replay)
 BAD_ARRIVAL = 6  # a lag or bioavailability below 0 (checked on the host before a solve)
 BAD_REGIMEN = 7  # a dose or infusion before the start, or a negative amount, rate or duration
 SWITCH_CAPACITY = 8  # more switch times than the slots sized at the scenario's values
@@ -498,11 +499,6 @@ def _program(
     with Z the zeroing of the groups that die there. These are the derivatives of the exact
     solution, computed to the solver's tolerance (the replay's are those of the computed
     solution, to round-off)."""
-    if cm.events and (record or steer):  # TODO(events E4): the replay through events
-        raise NotImplementedError(
-            "Reverse derivatives through events (when …: blocks) are not available yet; "
-            "forward derivatives (derivatives='forward') are."
-        )
     if record and ledger:
         raise ValueError("A recorded run has no ledger.")
     if steer and ledger:
@@ -867,7 +863,7 @@ def _program(
                 )
                 return s_out - f_after * at_dot, thd_out
 
-            return jax.vmap(one)(at_dot, S, Td, rise_dot)
+            return jax.vmap(one)(at_dot, S, Td, rise_dot) if P else one(at_dot, S, Td, rise_dot)
 
         def event_jump_events(r, k, th, u, S, Td, z_after, armed_after, died_after, th_after,
                               zm1, dosed, b, d_all, fires, rounds, zm2):  # fmt: skip
@@ -906,7 +902,7 @@ def _program(
                 )
                 return s_out - f_after * dt, thd_out
 
-            return jax.vmap(one)(S, Td, rise_dot)
+            return jax.vmap(one)(S, Td, rise_dot) if P else one(S, Td, rise_dot)
 
         def seg_body(s):
             a = s["a"]
@@ -1106,7 +1102,7 @@ def _program(
                     axis=-1,
                 )
                 b_dot = jnp.where(b < t1, cands_dot[..., b_which], 0.0)
-                if NE and P:
+                if NE:
                     died_n = jnp.where(ok, died, died | zm_all)
                     zs_ok, thd_ok = across_events(
                         b, b_dot, r.y, z_ok, r_s, thd, fun(b, r.y), th, armed_ok, died, th_next,
@@ -1150,6 +1146,16 @@ def _program(
                         "which": put("which", b_which),
                         "ev": put("ev", r.event),
                         "dosed": put("dosed", dosed),
+                        **(
+                            {
+                                "fires": put("fires", (fires & inst)[:REPLAY_ROUNDS]),
+                                "rounds": put("rounds", jnp.where(inst, rounds, 0)),
+                                "zero2": put("zero2", zm2 & inst),
+                                "theta": put("theta", th_run),
+                            }
+                            if NE
+                            else {}
+                        ),
                     },
                 }
             n_events = s["n_events"] + jnp.where(at_event, 1, 0)
@@ -1236,8 +1242,8 @@ def _program(
                     "n": zero,
                 },
             )
-            if P:
-                state["thd"] = theta_dot
+        if NE and carry:
+            state["thd"] = theta_dot
         if carry:  # the start: the initial values, then any doses at t0
             th_0, u_0, _ = segment_inputs(t0, state["armed"], state["died"])
             f_0 = rhs(t0, z, th_0, geom) + u_0
@@ -1271,6 +1277,13 @@ def _program(
                 "ev": jnp.full(record, -1, dtype=jnp.int64),
                 "dosed": jnp.zeros(record, dtype=bool),
             }
+            if NE:  # the events that fired at the segment's end, round by round
+                state["segs"].update(
+                    fires=jnp.zeros((record, REPLAY_ROUNDS, NE), dtype=bool),
+                    rounds=jnp.zeros(record, dtype=jnp.int64),
+                    zero2=jnp.zeros((record, G), dtype=bool),
+                    theta=jnp.zeros((record, theta.shape[0])),
+                )
         s = (
             while_running(seg_cond, seg_body, state, unkept="steps")
             if record

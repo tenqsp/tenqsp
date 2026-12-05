@@ -387,18 +387,19 @@ event mark once when B > Bt:
 """
 
 
-def forward_vs_differences(text, out, wrt, times, span, tol=TIGHT):
-    """d out / d wrt: forward derivatives through the events (JAX) against central
+def derivatives_vs_differences(text, out, wrt, times, span, tol=TIGHT, mode="forward"):
+    """d out / d wrt: derivatives through the events (JAX, ``mode``) against central
     differences of scipy solves at a tighter tolerance."""
     import jax
     import jax.numpy as jnp
 
     m = tq.Model.from_text(text)
     f = m.simulator(outputs=[out], **tol).function(
-        tq.Scenario(times=times), wrt=wrt, derivatives="forward"
+        tq.Scenario(times=times), wrt=wrt, derivatives=mode
     )
     x = jnp.asarray(f.x0)
-    got = np.asarray(jax.jacfwd(lambda v: f(v)[out])(x))
+    jac = jax.jacfwd if mode == "forward" else jax.jacrev
+    got = np.asarray(jac(lambda v: f(v)[out])(x))
     base = dict(zip(wrt, np.asarray(f.x0), strict=True))
     want = []
     for name in wrt:
@@ -423,31 +424,54 @@ def forward_vs_differences(text, out, wrt, times, span, tol=TIGHT):
     ],
     ids=["division", "time-of-event", "event-moves-a-switch"],
 )  # fmt: skip
-def test_forward_derivatives_through_events(text, out, wrt, times, span):
+@pytest.mark.parametrize("mode", ["forward", "reverse"])
+def test_derivatives_through_events(text, out, wrt, times, span, mode):
     """The event time moves with the parameters (dt* = -dg / (dg/dt)); the jump is
-    differentiated through (C = C + dose, td = t, a parameter that moves a switch)."""
-    got, want = forward_vs_differences(text, out, wrt, times, span)
+    differentiated through (C = C + dose, td = t, a parameter that moves a switch). Reverse:
+    the replay applies the recorded events at each segment's end (step E4)."""
+    got, want = derivatives_vs_differences(text, out, wrt, times, span, mode=mode)
     np.testing.assert_allclose(got, want, rtol=1e-6, atol=1e-7 * np.max(np.abs(want)))
 
 
-def test_forward_derivatives_of_the_on_demand_example():
+@pytest.mark.parametrize("mode", ["forward", "reverse"])
+def test_derivatives_of_the_on_demand_example(mode):
     """Up to 60 h (the treatment at 65 h is a near touch of Btreat: whether it fires
     depends on the tolerance)."""
-    got, want = forward_vs_differences(
+    got, want = derivatives_vs_differences(
         ON_DEMAND,
         "C",
         ["mu", "Btreat", "dose", "ke"],
         [5.0, 12.0, 30.0, 60.0],
         (0, 72),
         tol={"rtol": 1e-9, "atol": 1e-6},
+        mode=mode,
     )
     np.testing.assert_allclose(got, want, rtol=1e-4, atol=1e-6 * np.max(np.abs(want)))
 
 
-def test_reverse_derivatives_through_events_are_not_available_yet():
-    sim = tq.Model.from_text(DIVISION).simulator(outputs=["B"])
-    with pytest.raises(NotImplementedError, match="derivatives='forward'"):
-        sim.function(tq.Scenario(times=[1.0, 5.0]), wrt=["r"], derivatives="reverse")
+@pytest.mark.parametrize("mode", ["forward", "reverse"])
+def test_second_derivatives_through_events_are_refused(mode):
+    import jax
+    import jax.numpy as jnp
+
+    sim = tq.Model.from_text(DIVISION).simulator(outputs=["B"], **TIGHT)
+    f = sim.function(tq.Scenario(times=[1.0, 5.0]), wrt=["r"], derivatives=mode)
+
+    def loss(v):
+        return jnp.sum(f(v)["B"] ** 2)
+
+    with pytest.raises(ValueError, match="events \\(when …: blocks\\)"):
+        jax.hessian(loss)(jnp.asarray(f.x0))
+
+
+def test_the_replay_gives_the_run_s_outputs():
+    from tenqsp.backends import jax_replay
+
+    cm = tq.Model.from_text(ON_DEMAND).compile()
+    t = np.linspace(0, 72, 25)
+    rec = jax_replay.record(cm, (0, 72), times=t, rtol=1e-9, atol=1e-6)
+    np.testing.assert_allclose(np.asarray(jax_replay.replay(cm, rec)), rec.ys[:, : cm.n_states],
+                               rtol=1e-12, atol=1e-12)  # fmt: skip
 
 
 def test_the_native_backend_refuses_events():

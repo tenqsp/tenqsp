@@ -22,7 +22,8 @@ from jax.interpreters import ad, batching, mlir
 
 THROUGH_EVENTS = (
     "Second derivatives (jax.hessian, or a derivative of jax.grad) are not available for "
-    "models with extinction groups or switches: the derivative of an event's time is exact "
+    "models with extinction groups, switches or events (when …: blocks): the derivative of "
+    "an event's time is exact "
     "to first order only. Take central differences of the gradient instead."
 )
 

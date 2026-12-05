@@ -417,9 +417,10 @@ H = jax.hessian(loss)(f.x0)
 It works with both kinds of derivatives, with these limits; each raises an error that says
 so:
 
-- **models with extinction groups or switches**: not available. The derivative of an
-  event's time is exact to first order only, so a second derivative through it would be
-  slightly wrong. Take central differences of `jax.grad(loss)` instead.
+- **models with extinction groups, switches or events (`when …:` blocks)**: not
+  available. The derivative of an event's time is exact to first order only, so a second
+  derivative through it would be slightly wrong. Take central differences of
+  `jax.grad(loss)` instead.
 - **forward derivatives**: differentiate the gradient forward, with `jax.hessian` or
   `jax.jacfwd(jax.grad(loss))`, not `jax.jacrev(jax.grad(loss))`.
 - **large models** (those solved with sparse linear algebra): only with

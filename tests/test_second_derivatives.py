@@ -150,7 +150,7 @@ def test_through_an_extinction_event_refuses(derivatives, second):
     loss = loss_of(f, "C")
     # the gradient (which moves the event time) is right
     np.testing.assert_allclose(jax.grad(loss)(x), central_grad(loss, f.x0), rtol=1e-6)
-    with pytest.raises(ValueError, match="extinction groups or switches"):
+    with pytest.raises(ValueError, match="extinction groups, switches"):
         second(loss)(x)
 
 
