@@ -53,6 +53,8 @@ from tenqsp.ledger import build_ledger
 from tenqsp.lower import CompileError
 from tenqsp.regimen import check_at_dose, marked_times, output_rows
 from tenqsp.results import Solution
+from tenqsp.series import change_times, segment_values
+from tenqsp.series import split as series_split
 
 METHODS = ("BDF", "Radau")
 MAX_EVENTS = 10_000  # switch and extinction-group events per solve
@@ -246,6 +248,7 @@ def solve(
         raise ValueError(
             "Give either params= (changes by name) or theta= (whole vector), not both."
         )
+    params, over_time = series_split(cm, params, t0)  # parameters given over time
     th = np.array(cm._th(cm.theta(params) if theta is None else theta))
     cm.check_values(th)
     slot = cm.plan.switch_slot  # segment time of conditions on time (ADR 0006)
@@ -403,7 +406,9 @@ def solve(
     may_fire = [True] * len(events_)
     fired: list[tuple[float, str]] = []
     jumps: list[tuple[float, str, float, str]] = []  # (time, state, amount added, label)
-    path: list[tuple[float, np.ndarray]] = [(t0, th.copy())]  # theta from each time on
+    path = Path([(t0, th.copy())])  # theta from each time on
+    path.over_time = over_time
+    path.line_slots = list(getattr(cm.plan, "series_slots", {}).values())
 
     def event_sides(t, y):
         v = cm.event_values(t, y[:n], th)
@@ -492,6 +497,7 @@ def solve(
         [s for s in cm.switch_times(th, (t0, t1)) if t0 < s < t1] if has_time_switches else []
     )
     edges = {x for ts, te, _, _ in infusion_rates for x in (ts, te) if t0 < x < t1}
+    edges |= set(change_times(over_time, t0, t1))  # where a parameter given over time changes
     stops = sorted({td for td in events if t0 < td <= t1} | set(switches) | edges)
     bounds = [t0, *[s for s in stops if s < t1], t1]
     messages = []
@@ -549,6 +555,8 @@ def solve(
         seg_a = a
         if slot is not None:
             th[slot] = 0.5 * (a + b)  # conditions on time are constant on (a, b)
+        for i, v in segment_values(cm, over_time, a, b):  # parameters given over time
+            th[i] = v
         if infusion_rates:
             mid = 0.5 * (a + b)
             u[:] = 0.0
@@ -810,6 +818,18 @@ def _switch_events(cm: CompiledModel, direction: np.ndarray, th, n: int) -> list
     return out
 
 
+class Path(list):
+    """Theta from each time on (``(time, theta)``, in order), as events leave it, and the
+    parameters given over time (``over_time``: ``{name: (index, series)}``), which every
+    output reads at its own time."""
+
+    over_time: dict = {}
+    line_slots: list = []
+
+    def varies(self) -> bool:
+        return len(self) > 1 or bool(self.over_time)
+
+
 def theta_rows(path, T, before=None) -> np.ndarray:
     """Theta at each output time, from ``path`` (``(from time, theta)``, in order); at an
     event time the values just after it, as the state, except on a row read before the doses
@@ -822,7 +842,12 @@ def theta_rows(path, T, before=None) -> np.ndarray:
         ahead = starts + 4 * EPS * np.abs(starts)  # a before row at the event time: not yet
         which = np.where(before, np.searchsorted(ahead, T, side="left") - 1, which)
     stack = np.stack([p for _, p in path])
-    return stack[np.clip(which, 0, len(path) - 1)]
+    rows = stack[np.clip(which, 0, len(path) - 1)].copy()
+    for i, s in getattr(path, "over_time", {}).values():  # each output at its own time
+        rows[:, i] = np.asarray(s.at(T), dtype=np.float64)
+    for pair in getattr(path, "line_slots", ()):  # lines: the value itself at the output
+        rows[:, list(pair)] = np.nan
+    return rows
 
 
 def _crossings(values, direction, n: int, which, offsets) -> list:
@@ -1021,9 +1046,10 @@ def _solution(
         states[name] = Y[:, sl].reshape((T.size, *shape))
     observables, obs_axes = {}, {}
     parameters = {}
-    if path is not None and len(path) > 1:  # parameters set by events, at each output time
+    varies = path is not None and (len(path) > 1 or getattr(path, "over_time", None))
+    if varies:  # parameters set by events or given over time, at each output time
         rows = theta_rows(path, T, before)
-        for name in sorted(cm.assigned_params):
+        for name in sorted(set(cm.assigned_params) | set(getattr(path, "over_time", {}))):
             parameters[name] = rows[:, cm.params.index[name].start].copy()
     if cm.observable_exprs:
         if parameters:

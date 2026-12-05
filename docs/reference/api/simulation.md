@@ -5,6 +5,8 @@
 
 ::: tenqsp.Scenario
 
+::: tenqsp.series
+
 ::: tenqsp.Simulator
 
 ::: tenqsp.SimResult

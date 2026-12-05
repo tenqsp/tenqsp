@@ -49,6 +49,7 @@ from tenqsp.backends.jax_bdf import (
 )
 from tenqsp.backends.scipy_backend import (
     RELEASE,
+    Path,
     SolverError,
     _solution,
     dose_hint,
@@ -58,6 +59,7 @@ from tenqsp.backends.scipy_backend import (
 from tenqsp.compile import CompiledModel
 from tenqsp.ledger import build_ledger
 from tenqsp.regimen import check_at_dose, marked_times, output_rows
+from tenqsp.series import split as series_split
 
 
 def slots(k: int) -> int:
@@ -175,6 +177,9 @@ def solve(
         for member in dict.fromkeys(g.group):
             removed.append((te, member, float(rec_amount[r_, cm.layout.names.index(member)])))
     fired, jumps, path = _event_records(cm, out, th, t0)
+    path = Path(path)
+    path.over_time = run.over_time
+    path.line_slots = list(getattr(cm.plan, "series_slots", {}).values())
     stats["events"] = len(fired)
     book = None
     lag, frac = run.lag, run.frac
@@ -281,6 +286,7 @@ def _prepare(
         raise ValueError(
             "Give either params= (changes by name) or theta= (whole vector), not both."
         )
+    params, over_time = series_split(cm, params, t0)  # parameters given over time
     th = np.array(cm._th(cm.theta(params) if theta is None else theta))
     cm.check_values(th)
     if regimen is None and cm.dose_parts:
@@ -373,6 +379,8 @@ def _prepare(
     )
     if out_before.any():  # (none: the program as without, no new compile)
         args["before"] = jnp.asarray(pad(out_before, T, False).astype(bool))
+    if over_time:
+        args.update(series_args(over_time, getattr(cm.plan, "series_slots", {})))
     y_initial = np.asarray(cm.initial_state(th), dtype=np.float64)
     if initial is not None:
         start = np.asarray(initial, dtype=np.float64)
@@ -392,7 +400,96 @@ def _prepare(
         y_initial=y_initial, model_doses=regimen is None, lag=lag, frac=frac,
         b_event=b_event, b_share=b_share, i_event=i_event, i_share=i_share,
         out_before=out_before,
+        over_time=over_time,
     )  # fmt: skip
+
+
+def series_args(over_time, line_slots=None) -> dict:
+    """The program's inputs for parameters given over time: one row per series, padded to
+    the longest (times +inf, values the last): ``ser_t``, ``ser_v``, ``ser_n`` (points),
+    ``ser_idx`` (theta entry), ``ser_kind`` (0 next, 1 previous, 2 linear), and for a line
+    the theta slots of its slope and start (``ser_line``; a step series: its own entry
+    twice, written with its own value)."""
+    line_slots = line_slots or {}
+    rows = list(over_time.values())
+    K = slots(max(s.times.size for _, s in rows))
+    kinds = {"next": 0, "previous": 1, "linear": 2}
+    t = np.full((len(rows), K), np.inf)
+    v = np.zeros((len(rows), K))
+    for j, (_, s) in enumerate(rows):
+        m = s.times.size
+        t[j, :m] = s.times
+        vals = np.asarray(s.values, dtype=np.float64)
+        v[j, :m], v[j, m:] = vals, vals[-1]
+    return dict(
+        ser_t=jnp.asarray(t),
+        ser_v=jnp.asarray(v),
+        ser_n=jnp.asarray([s.times.size for _, s in rows], dtype=jnp.int64),
+        ser_idx=jnp.asarray([i for i, _ in rows], dtype=jnp.int64),
+        ser_kind=jnp.asarray([kinds[s.interpolate] for _, s in rows], dtype=jnp.int64),
+        ser_line=jnp.asarray(
+            [line_slots[nm] if s.interpolate == "linear" else (i, i)
+             for nm, (i, s) in over_time.items()],
+            dtype=jnp.int64,
+        ).reshape(len(rows), 2),
+    )  # fmt: skip
+
+
+def series_values(ser_t, ser_v, ser_n, ser_kind, a, b):
+    """Each series' value on the segment ``(a, b)`` (no change inside): a step series' value
+    at its midpoint; a linear one's at ``a``. Differentiable in ``ser_v``."""
+    mid = 0.5 * (a + b)
+
+    def one(t, v, n, kind):
+        last = n - 1
+        i_next = jnp.clip(jnp.searchsorted(t, mid, side="left"), 0, last)
+        i_prev = jnp.clip(jnp.searchsorted(t, mid, side="right") - 1, 0, last)
+        # linear at a: between point i and i+1 (flat outside)
+        i = jnp.clip(jnp.searchsorted(t, a, side="right") - 1, 0, last)
+        j = jnp.minimum(i + 1, last)
+        span = jnp.where(j > i, t[j] - t[i], 1.0)
+        w = jnp.where((j > i) & (a >= t[0]), jnp.clip((a - t[i]) / span, 0.0, 1.0), 0.0)
+        lin = jnp.where(a < t[0], v[0], v[i] + w * (v[j] - v[i]))
+        return jnp.where(kind == 0, v[i_next], jnp.where(kind == 1, v[i_prev], lin))
+
+    return jax.vmap(one)(ser_t, ser_v, ser_n, ser_kind)
+
+
+def series_lines(th, ser_t, ser_v, ser_n, ser_kind, ser_idx, ser_line, a, b):
+    """``th`` with each series' value on the segment ``(a, b)``, and for a line its slope
+    and start ``a`` (``CompiledModel.linear_series``)."""
+    th = th.at[ser_idx].set(series_values(ser_t, ser_v, ser_n, ser_kind, a, b))
+    mid = 0.5 * (a + b)
+
+    def slope(t, v, n):
+        k = jnp.searchsorted(t, mid, side="right") - 1
+        inside = (k >= 0) & (k < n - 1)
+        k0, k1 = jnp.clip(k, 0, t.shape[0] - 1), jnp.clip(k + 1, 0, t.shape[0] - 1)
+        span = jnp.where(inside, t[k1] - t[k0], 1.0)
+        return jnp.where(inside, (v[k1] - v[k0]) / span, 0.0)
+
+    lin = ser_kind == 2
+    s = jax.vmap(slope)(ser_t, ser_v, ser_n)
+    th = th.at[ser_line[:, 0]].set(jnp.where(lin, s, th[ser_line[:, 0]]))
+    return th.at[ser_line[:, 1]].set(jnp.where(lin, a, th[ser_line[:, 1]]))
+
+
+def series_at(ser_t, ser_v, ser_n, ser_kind, T):
+    """Each series' value at the times ``T``: ``(series, len(T))``; at a given time that
+    point's own value (``tenqsp.series.series.at``)."""
+
+    def one(t, v, n, kind):
+        last = n - 1
+        i_next = jnp.clip(jnp.searchsorted(t, T, side="left"), 0, last)
+        i_prev = jnp.clip(jnp.searchsorted(t, T, side="right") - 1, 0, last)
+        i = jnp.clip(i_prev, 0, last)
+        j = jnp.minimum(i + 1, last)
+        span = jnp.where(j > i, t[j] - t[i], 1.0)
+        w = jnp.where(j > i, jnp.clip((T - t[i]) / span, 0.0, 1.0), 0.0)
+        lin = jnp.where(T < t[0], v[0], v[i] + w * (v[j] - v[i]))
+        return jnp.where(kind == 0, v[i_next], jnp.where(kind == 1, v[i_prev], lin))
+
+    return jax.vmap(one)(ser_t, ser_v, ser_n, ser_kind)
 
 
 def _check(cm, out, run) -> list:
@@ -585,8 +682,16 @@ def _program(
         y_start=None,
         dot=None,
         before=None,
+        ser_t=None,
+        ser_v=None,
+        ser_n=None,
+        ser_idx=None,
+        ser_kind=None,
+        ser_line=None,
     ):
         n_all = atol.shape[0]
+        SER = ser_t is not None  # parameters given over time
+        ser_t_flat = ser_t.reshape(-1) if SER else jnp.zeros(0)
 
         def inputs(theta, b_time, b_amount, i_start, i_stop, i_rate):
             measure = cm._measure_impl(theta, geom)
@@ -708,6 +813,7 @@ def _program(
             b, _ = next_boundary(a)
             mid = 0.5 * (a + jnp.minimum(b, t1))
             th = th_run if slot is None else th_run.at[slot].set(mid)
+            th, _ = over_time(th, None, a, jnp.minimum(b, t1))
             th = with_floors(th, armed, died)
             on = (i_start <= mid) & (mid < i_stop)
             return th, jnp.zeros(n_all).at[i_index].add(jnp.where(on, i_rise, 0.0)), on
@@ -730,10 +836,37 @@ def _program(
         def next_boundary(a):
             """The next boundary after ``a``, and which candidate it is (for the replay:
             dose times, infusion starts, infusion stops, switch times, then t1)."""
-            cands = jnp.concatenate([b_time, i_start, i_stop, sw_times, jnp.array([t1])])
+            cands = jnp.concatenate(
+                [b_time, i_start, i_stop, sw_times, ser_t_flat, jnp.array([t1])]
+            )
             later = jnp.where(cands > a, cands, jnp.inf)
             k = jnp.argmin(later)
             return later[k], k
+
+        def over_time(th, thd, a, b):
+            """theta (and its derivative) on the segment ``(a, b)`` with the values of the
+            parameters given over time (a line's slope and start too)."""
+            if not SER:
+                return th, thd
+            th_new = series_lines(th, ser_t, ser_v, ser_n, ser_kind, ser_idx, ser_line, a, b)
+            if thd is None:
+                return th_new, None
+            touched = jnp.concatenate([ser_idx, ser_line[:, 0], ser_line[:, 1]])
+            v_dot = dot.get("ser_v") if dot else None
+            if v_dot is None:  # the series' values do not move: their entries are fixed
+                return th_new, thd.at[..., touched].set(0.0)
+
+            def along(vd):
+                return jax.jvp(
+                    lambda v_: series_lines(
+                        th, ser_t, v_, ser_n, ser_kind, ser_idx, ser_line, a, b
+                    ),
+                    (ser_v,),
+                    (vd,),
+                )[1]
+
+            moved = jax.vmap(along)(v_dot) if P else along(v_dot)
+            return th_new, thd.at[..., touched].set(moved[..., touched])
 
         def switch_values(t, z, th):
             return cm._switch_impl(t, z[:n], th, geom)
@@ -944,6 +1077,7 @@ def _program(
             th_run = s["theta"] if NE else theta  # with the values events have set
             thd = s["thd"] if (NE and carry) else (theta_dot if carry else None)
             th_base = th_run if slot is None else th_run.at[slot].set(mid)
+            th_base, thd = over_time(th_base, thd, a, b)
             th = with_floors(th_base, s["armed"], s["died"])
             armed, died = s["armed"], s["died"]
             on = (i_start <= mid) & (mid < i_stop)
@@ -1143,10 +1277,11 @@ def _program(
                 r_s = r.s.reshape(P, n_all) if P else r.s
                 sw_d = sw_dot if P else jnp.zeros_like(sw_times)
                 lead = (P,) if P else ()
-                cands_dot = jnp.concatenate(
-                    [b_time_dot, i_start_dot, i_stop_dot, sw_d, jnp.zeros(lead + (1,))],
+                cands_dot = jnp.concatenate(  # series times are fixed: they do not move
+                    [b_time_dot, i_start_dot, i_stop_dot, sw_d,
+                     jnp.zeros(lead + (ser_t_flat.shape[0] + 1,))],
                     axis=-1,
-                )
+                )  # fmt: skip
                 b_dot = jnp.where(b < t1, cands_dot[..., b_which], 0.0)
                 if NE:
                     died_n = jnp.where(ok, died, died | zm_all)

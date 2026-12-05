@@ -24,6 +24,7 @@ from pathlib import Path
 import numpy as np
 
 from tenqsp.regimen import Regimen, before
+from tenqsp.series import series
 
 
 class _ModelDoses:
@@ -124,7 +125,8 @@ class Scenario:
 
     # ------------------------------------------------------------------ JSON
     def to_dict(self) -> dict:
-        d: dict = {"name": self.name, "params": self.params}
+        params = {k: (v.to_dict() if isinstance(v, series) else v) for k, v in self.params.items()}
+        d: dict = {"name": self.name, "params": params}
         if isinstance(self.regimen, Regimen):  # absent: the model's doses
             d["regimen"] = self.regimen.to_list()
         if self.times is not None:
@@ -145,7 +147,10 @@ class Scenario:
         regimen = Regimen.from_list(d["regimen"]) if "regimen" in d else MODEL_DOSES
         return cls(
             name=d.get("name", ""),
-            params=d.get("params", {}),
+            params={
+                k: (series.from_dict(v) if isinstance(v, Mapping) and set(v) == {"series"} else v)
+                for k, v in d.get("params", {}).items()
+            },
             regimen=regimen,
             times=d.get("times"),
             start=d.get("start"),

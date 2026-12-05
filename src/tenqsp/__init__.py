@@ -69,6 +69,7 @@ from .regimen import (  # noqa: E402
     regimen_from_table,
     regimens_from_table,
 )
+from .series import series  # noqa: E402
 from .simulate import Scenario, SimResult, Simulator  # noqa: E402
 from .updates import check_updates, known_issues  # noqa: E402
 from .validate import ModelError, validate  # noqa: E402
@@ -95,6 +96,7 @@ __all__ = [
     "infusion",
     "regimen_from_table",
     "regimens_from_table",
+    "series",
     "abs",
     "acos",
     "asin",

@@ -119,7 +119,7 @@ class Function:
         sc = scenario if scenario is not None else Scenario()
         if not isinstance(sc, Scenario):
             raise TypeError(f"The first argument is a tq.Scenario, not {sc!r}.")
-        cm = _setup(sim)
+        cm = _setup(sim, [sc])
         run, regimen = _run_of(sim, cm, sc)
         self.scenario, self.outputs = sc, sim.outputs
         self.model = sim.model
@@ -213,7 +213,7 @@ class FunctionBatch:
         for sc in scenarios:
             if not isinstance(sc, Scenario):
                 raise TypeError(f"Every scenario is a tq.Scenario, not {sc!r}.")
-        cm = _setup(sim)
+        cm = _setup(sim, scenarios)
         self.scenarios, self.outputs, self.model = scenarios, sim.outputs, sim.model
         runs = [_run_of(sim, cm, sc) for sc in scenarios]
         doses = {run.model_doses for run, _ in runs}
@@ -245,6 +245,7 @@ class FunctionBatch:
         }
         for run, _ in runs:
             _pad_run(run, sizes)
+        _align_series([run for run, _ in runs], getattr(cm.plan, "series_slots", {}))
         self.x0 = np.stack([_x0(run, w, reg) for (run, reg), w in zip(runs, resolved, strict=True)])
         datas = [_data(run, w, reg) for (run, reg), w in zip(runs, resolved, strict=True)]
         for i, d in enumerate(datas[1:], start=2):
@@ -282,6 +283,8 @@ class FunctionBatch:
             from tenqsp.backends.native import program as native
 
             why = native.unsupported(cm, self.derivatives)
+            if why is None and any(getattr(run, "over_time", None) for run, _ in runs):
+                why = "a parameter given over time (tq.series); use backend='jax'"
             if why is not None:
                 raise ValueError(f"backend='native' is not possible here: {why}.")
             if batch != "vmap":
@@ -416,6 +419,34 @@ def _pad_run(run, sizes) -> None:
         run.args[k] = jnp.concatenate([a, fill])
 
 
+def _align_series(runs, line_slots=None) -> None:
+    """Give every run of a batch the same parameters given over time, with the same number
+    of points (one shape, one build): a run without a series for one of them gets a
+    constant one at its own value."""
+    names = {}
+    for run in runs:
+        for name, (i, _) in getattr(run, "over_time", {}).items():
+            names[name] = i
+    if not names:
+        return
+    from tenqsp.series import series
+
+    for run in runs:
+        own = dict(getattr(run, "over_time", {}))
+        for name, i in names.items():
+            if name not in own:
+                own[name] = (i, series([run.t0], [float(run.th[i])]))
+        run.over_time = {name: own[name] for name in sorted(names, key=names.get)}
+        run.args.update(jb.series_args(run.over_time, line_slots))
+    K = max(run.args["ser_t"].shape[1] for run in runs)
+    for run in runs:
+        t, v = run.args["ser_t"], run.args["ser_v"]
+        if t.shape[1] < K:
+            extra = K - t.shape[1]
+            run.args["ser_t"] = jnp.concatenate([t, jnp.full((t.shape[0], extra), jnp.inf)], 1)
+            run.args["ser_v"] = jnp.concatenate([v, jnp.repeat(v[:, -1:], extra, axis=1)], 1)
+
+
 def _label(sc) -> str:
     return f"'{sc.name}'" if sc.name else "no name"
 
@@ -464,14 +495,16 @@ def _choose(derivatives, n_names: int):
     return derivatives
 
 
-def _setup(sim):
-    """The compiled model; derivatives come from the JAX BDF. (The step limit, the
-    simulator's ``max_steps``, is an input of the programs, like the tolerances: in
-    ``_run_of``.)"""
+def _setup(sim, scenarios=()):
+    """The compiled model (with a line for each parameter a scenario gives as a linear
+    series); derivatives come from the JAX BDF. (The step limit, the simulator's
+    ``max_steps``, is an input of the programs, like the tolerances: in ``_run_of``.)"""
+    from tenqsp.series import linear_names
+
     options = dict(sim.options)
     if options.get("method", "BDF") != "BDF":
         raise ValueError("Derivatives come from the JAX BDF; the method must be 'BDF'.")
-    return sim.model.compile()
+    return sim.model.compile(linear_series=linear_names([sc.params for sc in scenarios]))
 
 
 def _run_of(sim, cm, sc):
@@ -550,6 +583,8 @@ def _why_not_stacked(cm, derivatives, runs, units: int) -> str | None:
         return "reverse derivatives (the replay of a stacked run is not available)"
     if any("before" in run.args for run, _ in runs):
         return "outputs read before a dose (at_dose, tq.before)"
+    if any(getattr(run, "over_time", None) for run, _ in runs):
+        return "a parameter given over time (tq.series)"
     if len({float(run.args["t0"]) for run, _ in runs}) > 1:
         return "the scenarios start at different times"
     times = [
@@ -881,6 +916,18 @@ def _positive(v, what: str) -> jax.Array:
     return a
 
 
+_SER = ("ser_t", "ser_v", "ser_n", "ser_idx", "ser_kind", "ser_line")  # parameters given over time
+
+
+def _with_series(args, t_out):
+    """The parameters given over time at each output time: ``(theta entries, values (T,
+    series))``, or None."""
+    if "ser_t" not in args:
+        return None
+    at = jb.series_at(args["ser_t"], args["ser_v"], args["ser_n"], args["ser_kind"], t_out)
+    return args["ser_idx"], at.T
+
+
 def _data(run, where, regimen) -> dict:
     """Everything the program needs that is not structure: the base inputs, and where each
     entry of x goes (index arrays, so scenarios of one shape share the build)."""
@@ -948,6 +995,7 @@ def _data(run, where, regimen) -> dict:
         "x_inf_start": pick("infusion", "start"),
         # the direction that steers the steps (module docstring): fixed signs and weights
         "steer": jnp.asarray(rng.choice([-1.0, 1.0], k) * rng.uniform(0.5, 1.5, k)),
+        **{key: a[key] for key in _SER if key in a},
     }
 
 
@@ -1003,6 +1051,7 @@ def _inputs(x, data, model_doses):
         "atol": data["atol"],
         "max_step": data["max_step"],
         "max_steps": data["max_steps"],
+        **{key: data[key] for key in _SER if key in data},
     }
     return args, dot
 
@@ -1052,12 +1101,14 @@ def _function_program(cm, model_doses: bool, capacity: int, outputs):
             args["sw_capacity"],
             args["y_start"],
             before=args["before"],
+            **{key: args[key] for key in _SER if key in args},
         )
         # NaN values and NaN derivatives (the second term: a run that failed before its
         # first step replays nothing, so its outputs would not depend on x at all)
         bad = jnp.where(status == OK, 0.0, jnp.nan)
         ys = ys * jnp.where(status == OK, 1.0, jnp.nan) + bad * jnp.sum(x)
-        return outputs_of(theta, ys, data["t_out"], th_rows), status, out["most_steps"]
+        over = _with_series(args, data["t_out"])
+        return outputs_of(theta, ys, data["t_out"], th_rows, over), status, out["most_steps"]
 
     jitted = jax.jit(impl)
     cm._lazy[key] = jitted
@@ -1146,7 +1197,8 @@ def _sens_program(cm, model_doses: bool, outputs, p: int):
         bad = jnp.where(status == OK, 0.0, jnp.nan)
         ys = ys * jnp.where(status == OK, 1.0, jnp.nan) + bad * jnp.sum(x)
         th_rows = th if cm.assigned_params else None
-        return outputs_of(args["theta"], ys, data["t_out"], th_rows), status, most
+        over = _with_series(args, data["t_out"])
+        return outputs_of(args["theta"], ys, data["t_out"], th_rows, over), status, most
 
     jitted = jax.jit(impl)
     cm._lazy[key] = jitted
@@ -1158,6 +1210,7 @@ def _outputs_of(cm, outputs):
     states at the output times."""
     geom = cm.geom
     out_slots = [i for i in (cm.plan.switch_slot,) if i is not None] + list(cm.floor_slots)
+    out_slots += [i for pair in getattr(cm.plan, "series_slots", {}).values() for i in pair]
     frame = cm.plan.frame
     states = set(cm.layout.names)
     # the theta entries events set (their values over time: ``th_rows``)
@@ -1165,11 +1218,14 @@ def _outputs_of(cm, outputs):
         sorted({a[2] for e in cm.events for a in e.assign if a[0] == "param"}), dtype=np.int64
     )
 
-    def outputs_of(theta, ys, t_out, th_rows=None):
+    def outputs_of(theta, ys, t_out, th_rows=None, over=None):
         th_out = theta.at[jnp.asarray(out_slots, dtype=jnp.int64)].set(jnp.nan)
         if th_rows is not None and assigned.size:  # one theta per output time
             th_out = jnp.broadcast_to(th_out, (ys.shape[0], th_out.shape[0]))
             th_out = th_out.at[:, assigned].set(th_rows[:, assigned])
+        if over is not None:  # parameters given over time, at each output time
+            th_out = jnp.broadcast_to(th_out, (ys.shape[0], th_out.shape[-1]))
+            th_out = th_out.at[:, over[0]].set(over[1])
         result = {}
         unpacked = jax.vmap(cm.layout.unpack)(ys)
         obs = None
@@ -1223,7 +1279,9 @@ def _forward_program(cm, model_doses: bool, outputs):
         status = out["status"]
         ys = out["ys"] * jnp.where(status == OK, 1.0, jnp.nan)
         th_rows = out.get("ths")  # parameters events set, at each output time
-        return outputs_of(args["theta"], ys, data["t_out"], th_rows), status, out["most_steps"]
+        over = _with_series(args, data["t_out"])
+        most = out["most_steps"]
+        return outputs_of(args["theta"], ys, data["t_out"], th_rows, over), status, most
 
     jitted = jax.jit(impl)
     cm._lazy[key] = jitted
@@ -1242,7 +1300,8 @@ def _formula_program(cm, model_doses: bool, outputs, derivatives: bool):
         args, _ = _inputs(x if derivatives else _no_derivatives(x), data, model_doses)
         t_out = data["t_out"]
         ys = jnp.zeros((t_out.shape[0], 0))
-        return outputs_of(args["theta"], ys, t_out), jnp.asarray(OK), jnp.asarray(0)
+        over = _with_series(args, t_out)
+        return outputs_of(args["theta"], ys, t_out, None, over), jnp.asarray(OK), jnp.asarray(0)
 
     jitted = jax.jit(impl)
     cm._lazy[key] = jitted

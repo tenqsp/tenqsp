@@ -237,6 +237,12 @@ def _replay_program(cm: CompiledModel, model_doses: bool):
         sw_capacity,
         y_start=None,
         before=None,
+        ser_t=None,
+        ser_v=None,
+        ser_n=None,
+        ser_idx=None,
+        ser_kind=None,
+        ser_line=None,
     ):
         measure = cm._measure_impl(theta, geom)
         if model_doses:  # as the program: the model's doses are formulas of theta
@@ -286,6 +292,11 @@ def _replay_program(cm: CompiledModel, model_doses: bool):
             th_run = theta if th_run is None else th_run
             mid = segs["mid"][k]
             th = th_run if slot is None else th_run.at[slot].set(mid)
+            if ser_t is not None:  # parameters given over time: their values on the segment
+                a_k = segs["a"][k]
+                th = jb.series_lines(
+                    th, ser_t, ser_v, ser_n, ser_kind, ser_idx, ser_line, a_k, 2 * mid - a_k
+                )
             if floor_slot.size:  # as the run had them (jax_backend: floored)
                 th = th.at[floor_slot].set(jnp.where(segs["floored"][k], 1.0, 0.0))
             on = (i_start <= mid) & (mid < i_stop)
