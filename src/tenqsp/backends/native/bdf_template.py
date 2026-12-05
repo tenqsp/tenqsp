@@ -494,12 +494,13 @@ def _bdf(t0, t1, y0, s0, th, u, TD, UD, P, t_out, ys, ss, i_out, out_before, rto
 def run_one(theta, theta_dot, y0, y0_dot, b_time, b_time_dot, b_index, rise, rise_dot,
             i_start, i_start_dot, i_stop, i_stop_dot, i_index, i_rise, i_rise_dot,
             t0, t1, t_out, rtol, atol, max_step, max_steps, sw_time, sw_time_dot,
-            sw_slot):  # fmt: skip
+            sw_slot, before):  # fmt: skip
     """One scenario, as the JAX program's segment loop without events: boluses applied at
     the start of each segment, infusions constant on it, the conditions on time evaluated
     at its midpoint (``theta[sw_slot]``; -1: the model has none), the sensitivities' jumps
     at moving boundaries (``across``). Returns ys (T, n), S (T, P, n), status, most steps
-    in a segment."""
+    in a segment. ``before`` (one per output time, nonzero: read before the doses at that
+    time) marks the rows written at a segment's end, before its doses."""
     n = y0.size
     P = theta_dot.shape[0]
     T = t_out.size
@@ -523,6 +524,11 @@ def run_one(theta, theta_dot, y0, y0_dot, b_time, b_time_dot, b_index, rise, ris
     i_out = 0
     most = 0
     a = t0
+    while i_out < T and t_out[i_out] == t0 and before[i_out]:  # before the doses at t0
+        ys[i_out] = z
+        if P:
+            ss[i_out] = zs
+        i_out += 1
     # the start: any doses at t0, and (a dose at t0 that moves) the jump of the derivative
     z_start = z.copy()
     first_at_t0 = -1
@@ -562,6 +568,11 @@ def run_one(theta, theta_dot, y0, y0_dot, b_time, b_time_dot, b_index, rise, ris
         most = max(most, steps)
         if status != OK:
             return ys, ss.reshape(T, P, n), status, most
+        while i_out < T and t_out[i_out] == b and before[i_out]:  # before the doses at b
+            ys[i_out] = y_end
+            if P:
+                ss[i_out] = s_end
+            i_out += 1
         # the boundary: its doses; the derivative jumps where the boundary moves
         z_after = y_end.copy()
         for k in range(nb):
@@ -597,7 +608,7 @@ def run_one(theta, theta_dot, y0, y0_dot, b_time, b_time_dot, b_index, rise, ris
 def run_many(lo, hi, theta, theta_dot, y0, y0_dot, b_time, b_time_dot, b_index, rise,
              rise_dot, i_start, i_start_dot, i_stop, i_stop_dot, i_index, i_rise, i_rise_dot,
              t0, t1, t_out, rtol, atol, max_step, max_steps, sw_time, sw_time_dot, sw_slot,
-             YS, SS, st, mo):  # fmt: skip
+             before, YS, SS, st, mo):  # fmt: skip
     """Scenarios ``lo`` to ``hi`` of a batch (every input with a leading scenario axis), each
     as ``run_one``, into ``YS``, ``SS``, ``st`` and ``mo``: one call from Python for many
     scenarios."""
@@ -606,7 +617,7 @@ def run_many(lo, hi, theta, theta_dot, y0, y0_dot, b_time, b_time_dot, b_index, 
             theta[j], theta_dot[j], y0[j], y0_dot[j], b_time[j], b_time_dot[j], b_index[j],
             rise[j], rise_dot[j], i_start[j], i_start_dot[j], i_stop[j], i_stop_dot[j],
             i_index[j], i_rise[j], i_rise_dot[j], t0[j], t1[j], t_out[j], rtol[j], atol[j],
-            max_step[j], max_steps[j], sw_time[j], sw_time_dot[j], sw_slot[j],
+            max_step[j], max_steps[j], sw_time[j], sw_time_dot[j], sw_slot[j], before[j],
         )  # fmt: skip
         YS[j] = ys
         SS[j] = ss

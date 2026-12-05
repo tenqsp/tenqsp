@@ -251,7 +251,7 @@ def native_sens_program(cm, model_doses: bool, outputs, p: int):
             theta, dth, y0, dy0, b_time, db, args["b_index"], rise, drise, i_start, dis,
             i_stop, dist, args["i_index"], i_rise, dirise, args["t0"], args["t1"],
             args["t_out"], args["rtol"], args["atol"][:n], args["max_step"], args["max_steps"],
-            sw, dsw, jnp.asarray(-1 if slot is None else slot),
+            sw, dsw, jnp.asarray(-1 if slot is None else slot), args["before"],
         )  # fmt: skip
         ins = tuple(jnp.asarray(a) for a in ins)
         layout = tuple(a.shape for a in ins)  # unpacked by _host
@@ -317,7 +317,7 @@ def _pool():
 
 
 # the inputs of ``run_one`` (theta, its derivatives, y0, ..., max_steps) that are integers
-_INTS = (6, 13, 22, 25)  # b_index, i_index, max_steps, sw_slot
+_INTS = (6, 13, 22, 25, 26)  # b_index, i_index, max_steps, sw_slot, before
 
 
 def _host(mod, layout):

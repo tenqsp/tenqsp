@@ -23,7 +23,7 @@ from pathlib import Path
 
 import numpy as np
 
-from tenqsp.regimen import Regimen
+from tenqsp.regimen import Regimen, before
 
 
 class _ModelDoses:
@@ -128,7 +128,9 @@ class Scenario:
         if isinstance(self.regimen, Regimen):  # absent: the model's doses
             d["regimen"] = self.regimen.to_list()
         if self.times is not None:
-            d["times"] = list(self.times)
+            d["times"] = [  # tq.before(12) as {"before": 12}
+                {"before": float(t)} if isinstance(t, before) else t for t in self.times
+            ]
         if self.start is not None:
             d["start"] = self.start
         if self.initial is not None:
@@ -200,12 +202,14 @@ class SimResult:
 class Simulator:
     """A model ready to run many times: ``sim = m.simulator(outputs=["conc"])``, then
     ``sim(scenario)`` or ``sim(params=..., regimen=..., times=...)``. Solver settings
-    (``backend``, ``method``, ``rtol``, ``atol``, ``max_step``, ``ledger``, ``max_steps``) are
-    fixed here, so every run is comparable. Changing values never
+    (``backend``, ``method``, ``rtol``, ``atol``, ``max_step``, ``ledger``, ``max_steps``,
+    ``at_dose``) are fixed here, so every run is comparable. Changing values never
     rebuilds the model."""
 
     def __init__(self, model, outputs: Sequence[str] | None = None, **options):
-        allowed = {"method", "rtol", "atol", "max_step", "ledger", "backend", "max_steps"}
+        allowed = {
+            "method", "rtol", "atol", "max_step", "ledger", "backend", "max_steps", "at_dose",
+        }  # fmt: skip
         unknown = set(options) - allowed
         if unknown:
             raise TypeError(
@@ -275,7 +279,7 @@ class Simulator:
             raise ValueError(f"The last output time ({t1:g}) must be after the start ({t0:g}).")
         sol = self.model.solve(
             (t0, t1),
-            times=np.asarray(sc.times),
+            times=list(sc.times),  # (a list: keeps tq.before marks)
             params=sc.params or None,
             regimen=sc.regimen if isinstance(sc.regimen, Regimen) else None,
             **({"initial": sc.initial_vector(self.model.compile())} if sc.initial else {}),
@@ -372,7 +376,14 @@ class Simulator:
 
 
 def _times(x) -> tuple[float, ...]:
-    ts = tuple(_finite(v, "output time") for v in np.ravel(np.asarray(x, dtype=object)))
+    def one(v):
+        if isinstance(v, Mapping) and set(v) == {"before"}:  # from to_dict
+            v = before(_finite(v["before"], "output time"))
+        t = _finite(v, "output time")
+        return before(t) if isinstance(v, before) else t
+
+    items = list(x) if isinstance(x, list | tuple) else np.ravel(np.asarray(x, dtype=object))
+    ts = tuple(one(v) for v in items)
     if not ts:
         raise ValueError("times is empty.")
     if any(b < a for a, b in zip(ts, ts[1:], strict=False)):
