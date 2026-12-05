@@ -24,6 +24,16 @@ versioning; `0.x` releases may change the API.
   after the event, as at a dose, also when the solver places the event a rounding error
   later than the output time; the ledger books the change there too.
 
+### Fixed
+- **Derivatives just after a bolus into an empty compartment** (JAX and native backends).
+  A derivative that is exactly 0 until a dose (d B / d EC50 before any drug is given)
+  grows from 0 just after it, and so does its error scale; the step taken (t + h, rounded,
+  minus t) differed from the step its history was scaled for by the rounding, about
+  eps |t| / h, which failed every step size there ("required step size is less than
+  spacing between numbers") at tight tolerances with large states. The derivative's history
+  is now scaled to the step taken; the state's steps, and every result that ran before, are
+  unchanged.
+
 ## [0.9.4] — 2026-12-04
 Models with a condition on time now run on the native backend, so tenqsp-fit's fits with
 variability between occasions run natively too (an example with 40 subjects: FOCE-I 68 s

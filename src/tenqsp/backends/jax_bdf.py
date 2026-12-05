@@ -542,7 +542,17 @@ def bdf(
         pre = pre * jnp.where(past, f_past, 1.0)
         n_equal = jnp.where(past, 0, n_equal)
         lu_valid = c.lu_valid & ~past
-        h = jnp.where(c.retry, h, t_new - c.t)
+        h_taken = jnp.where(c.retry, h, t_new - c.t)
+        if carry_s:
+            # the step taken, t_new - t, differs from the one the difference arrays were
+            # scaled for by the rounding of t + h (scipy too). Harmless for the state, whose
+            # error is measured against its size; but a derivative that starts from 0 (just
+            # after a dose) grows as h, so its error scale does too, and a mismatch of
+            # eps |t| / h (1e-7 at h = 1e-8, t = 10) failed every step size there. So the
+            # derivative's array is scaled to the step taken; the state's steps stay scipy's.
+            f_round = jnp.where(past | c.retry, 1.0, h_taken / h)
+            Ds = jnp.where(f_round != 1.0, _change_D(Ds, c.order, f_round), Ds)
+        h = h_taken
 
         order = c.order
         y_predict, psi = predict(D, order)

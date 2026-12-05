@@ -3,6 +3,16 @@
   "about": "Problems found in released versions of TenQSP. Each entry gives the first version affected (introduced), the version that fixed it (fixed_in, null while open), whether it could change results without an error (changes_results), and the areas it touches. Read by tq.known_issues() and tq.check_updates().",
   "issues": [
     {
+      "id": "sens-after-bolus-from-zero",
+      "title": "Derivatives failed just after a bolus into an empty compartment (JAX and native backends)",
+      "area": ["derivatives", "doses"],
+      "introduced": "0.7.0",
+      "fixed_in": "0.9.5",
+      "changes_results": false,
+      "details": "A derivative that is exactly 0 until a dose (for example d B / d EC50 before any drug is given) grows from 0 just after it. The rounding of t + h made the step taken differ from the one its history was scaled for, which at tight tolerances (atol 1e-9 or less) and large states failed every step size: 'required step size is less than spacing between numbers', for forward derivatives, sensitivities and steered reverse derivatives. Runs that succeeded were right.",
+      "workaround": "A looser atol (1e-8 or more), or the scipy backend for the solve itself."
+    },
+    {
       "id": "renewal-density-no-warning",
       "title": "No warning for a renewal written as a density on an axis crossed at a speed other than 1",
       "area": ["model"],

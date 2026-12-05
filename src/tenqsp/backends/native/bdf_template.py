@@ -376,6 +376,7 @@ def _bdf(t0, t1, y0, s0, th, u, TD, UD, P, t_out, ys, ss, i_out, out_before, rto
             if h < min_step:
                 return TOO_SMALL_STEP, i_out, y, s, steps
             t_new = t + h
+            h_scaled = h  # the step the difference arrays are scaled for
             if t_new > t1:
                 f = abs(t1 - t) / h
                 _change_D(D, order, f, Wd)
@@ -384,7 +385,11 @@ def _bdf(t0, t1, y0, s0, th, u, TD, UD, P, t_out, ys, ss, i_out, out_before, rto
                 n_equal = 0
                 lu_valid = False
                 t_new = t1
+                h_scaled = t1 - t
             h = t_new - t
+            if P and h != h_scaled:
+                # rounding of t + h: the derivatives' array to the step taken (jax_bdf.bdf)
+                _change_D(Ds, order, h / h_scaled, Ws)
             retry = True
             while retry:
                 retry = False
