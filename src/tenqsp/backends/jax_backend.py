@@ -48,6 +48,7 @@ from tenqsp.backends.jax_bdf import (
     while_running,
 )
 from tenqsp.backends.scipy_backend import (
+    RELEASE,
     SolverError,
     _solution,
     dose_hint,
@@ -730,22 +731,23 @@ def _program(
         def atom_values(t, z, th):
             return cm._event_values_impl(t, z[:n], th, geom)
 
-        def atom_sides(t, z, th, pin, pin_on):
+        def atom_sides(t, z, th, pin, pin_on, pin_d):
             """The side of 0 of each comparison; a pinned one (just crossed, its value ~0)
-            keeps its side until its value is on that side by itself."""
+            keeps its side until its value is on that side by itself, or has gone back past
+            0 by more than ``pin_d`` (round-off: it touched the boundary and turned)."""
             v = atom_values(t, z, th)
             sd = jnp.sign(v)
-            pin_on = pin_on & (sd != pin)
+            pin_on = pin_on & (sd != pin) & (jnp.abs(v) <= pin_d)
             return jnp.where(pin_on, pin, sd), v, pin_on
 
-        def cascade(t, z, th, was, may, pin, pin_on, erec):
+        def cascade(t, z, th, was, may, pin, pin_on, pin_d, erec):
             """Fire the events whose condition went from false to true, in written order,
             each seeing the ones before; again while one fires (as the scipy backend).
             Returns the new state and theta, and which events fired in which round."""
 
             def body(c):
                 z, th, was, may, pin_on, erec, fires, rnd, _ = c
-                sd, v, pin_on = atom_sides(t, z, th, pin, pin_on)
+                sd, v, pin_on = atom_sides(t, z, th, pin, pin_on, pin_d)
                 truth = cm.event_truth_jax(sd)
                 due = truth & ~was & may  # all found at the round's start fire, in order
                 was = truth
@@ -773,7 +775,7 @@ def _program(
                     v = jnp.where(fire, v_new, v)
                     now = now | fire
                 # a condition the round made false has fallen; one it made true fires next
-                sd, _, pin_on = atom_sides(t, z, th, pin, pin_on)
+                sd, _, pin_on = atom_sides(t, z, th, pin, pin_on, pin_d)
                 was = jnp.where(now, was & cm.event_truth_jax(sd), was)
                 return z, th, was, may, pin_on, erec, fires, rnd + 1, now
 
@@ -921,8 +923,8 @@ def _program(
             d = jnp.where(s["fresh"], aim(a, s["z"], th), s["d"]) if E else s["d"]
             d_watch = d
             if NE:  # the comparisons of events that may still fire, away from their side
-                pin, pin_on = s["pin"], s["pin_on"]
-                sd_fresh, _, pin_fresh = atom_sides(a, s["z"], th, pin, pin_on)
+                pin, pin_on, pin_d = s["pin"], s["pin_on"], s["pin_d"]
+                sd_fresh, _, pin_fresh = atom_sides(a, s["z"], th, pin, pin_on, pin_d)
                 sd = jnp.where(s["fresh"], sd_fresh, s["sd"])
                 pin_on = jnp.where(s["fresh"], pin_fresh, pin_on)
                 active = jnp.any(s["may"][:, None] & jnp.asarray(uses), axis=0)
@@ -940,7 +942,8 @@ def _program(
                 parts = [totals(z) - thr, sw]
                 if NA:
                     va = atom_values(t, z, th)
-                    ga = jnp.where(da == 0, jnp.abs(va) - TINY, va - da * TINY)
+                    off = jnp.where(pin_on, pin_d, TINY)  # a held side: its release distance
+                    ga = jnp.where(da == 0, jnp.abs(va) - TINY, va - da * off)
                     parts.append(jnp.where(active, ga, 1.0))  # not watched: never crosses
                 return jnp.concatenate(parts)
 
@@ -1050,10 +1053,21 @@ def _program(
                 side_new = jnp.where(sd[ka] != 0, -sd[ka], jnp.sign(v_at))
                 pin_i = jnp.where(at_atom, pin.at[ka].set(side_new), pin)
                 pin_on_i = jnp.where(at_atom, pin_on.at[ka].set(True), pin_on)
+                # how far back past 0 releases it: round-off of the comparison's two sides, or
+                # what it moves over 64 units of round-off of the time, if more
+                scale = cm._event_scales_impl(r.t, z_ev[:n], th, geom)[ka]
+                _, rate = jax.jvp(
+                    lambda t_, z_: atom_values(t_, z_, th)[ka], (r.t, z_ev), (1.0, fun(r.t, z_ev))
+                )
+                t_size = jnp.maximum(1.0, jnp.abs(r.t))
+                release_at = jnp.maximum(
+                    jnp.maximum(RELEASE * scale, RELEASE * t_size * jnp.abs(rate)), TINY
+                )
+                pin_d_i = jnp.where(at_atom, pin_d.at[ka].set(release_at), pin_d)
                 z_pre = jnp.where(ok, z_ok, z_ev)
                 armed_pre = jnp.where(ok, armed_ok, armed_ev)
                 z_c, th_c, was_c, may_c, pin_on_c, erec_c, fires, rounds, fired, endless = cascade(
-                    t_i, z_pre, th, s["was"], s["may"], pin_i, pin_on_i, s["erec"]
+                    t_i, z_pre, th, s["was"], s["may"], pin_i, pin_on_i, pin_d_i, s["erec"]
                 )
                 fired = fired & inst
                 # groups again: an event may have moved one across its threshold
@@ -1079,12 +1093,13 @@ def _program(
                     flip = at_event & (r.event >= G) & (r.event < G + E) & (d_watch[ks] != 0)
                     d_re = d_re.at[ks].set(jnp.where(flip, -d_watch[ks], d_re[ks]))
                     d = jnp.where(at_event & fired, d_re, d)
-                sd_c, _, pin_on_c = atom_sides(t_i, z_c, th_next, pin_i, pin_on_c)
+                sd_c, _, pin_on_c = atom_sides(t_i, z_c, th_next, pin_i, pin_on_c, pin_d_i)
                 ev_next = {
                     "was": jnp.where(inst, was_c, s["was"]),
                     "may": jnp.where(inst, may_c, s["may"]),
                     "pin": jnp.where(inst, pin_i, pin),
                     "pin_on": jnp.where(inst, pin_on_c, pin_on),
+                    "pin_d": jnp.where(inst, pin_d_i, pin_d),
                     "sd": jnp.where(inst, sd_c, sd),
                     "erec": jax.tree_util.tree_map(
                         lambda x, y: jnp.where(inst, x, y), erec_c, s["erec"]
@@ -1250,13 +1265,14 @@ def _program(
         }
         if NE:  # events: never at the start (their conditions after the doses at t0)
             pin0 = jnp.zeros(NA)
-            sd0, _, _ = atom_sides(t0, z_start, theta, pin0, jnp.zeros(NA, dtype=bool))
+            sd0, _, _ = atom_sides(t0, z_start, theta, pin0, jnp.zeros(NA, dtype=bool), pin0)
             state.update(
                 theta=theta,
                 was=cm.event_truth_jax(sd0),
                 may=jnp.ones(NE, dtype=bool),
                 pin=pin0,
                 pin_on=jnp.zeros(NA, dtype=bool),
+                pin_d=jnp.zeros(NA),
                 sd=sd0,
                 erec={
                     "t": jnp.full(EVENT_RECORDS, jnp.nan),

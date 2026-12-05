@@ -399,6 +399,7 @@ class CompiledModel:
         self._parse_switches()
         self._switch = jax.jit(self._switch_impl)
         self._event_values = jax.jit(self._event_values_impl)
+        self._event_scales = jax.jit(self._event_scales_impl)
         self._event_jump = jax.jit(self._event_jump_impl, static_argnums=0)
 
     # ------------------------------------------------------------------ public functions
@@ -1238,6 +1239,26 @@ class CompiledModel:
             return jnp.zeros((0,))
         ev, _ = self._evaluator(t, y, theta, geom)
         return jnp.stack([jnp.reshape(ev.expr(a.lhs - a.rhs), ()) for a in self.event_atoms])
+
+    def _event_scales_impl(self, t, y, theta, geom):
+        """``|lhs| + |rhs|`` of each comparison: the size its round-off is relative to."""
+        if not self.event_atoms:
+            return jnp.zeros((0,))
+        ev, _ = self._evaluator(t, y, theta, geom)
+        return jnp.stack(
+            [
+                jnp.reshape(jnp.abs(ev.expr(a.lhs)) + jnp.abs(ev.expr(a.rhs)), ())
+                for a in self.event_atoms
+            ]
+        )
+
+    def event_scales(self, t, y, theta=None) -> np.ndarray:
+        """``|lhs| + |rhs|`` of each comparison at ``(t, y)``."""
+        return np.asarray(
+            self._event_scales(
+                _time(t), jnp.asarray(y)[: self.layout.size], self._th(theta), self.geom
+            )
+        )
 
     def event_values(self, t, y, theta=None) -> np.ndarray:
         """``lhs - rhs`` of each comparison in the events' conditions at ``(t, y)``."""

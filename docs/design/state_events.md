@@ -124,6 +124,14 @@ evaluated and the event fires if it went false → true (rule 1). Comparisons on
 functions too (not precomputed segment boundaries), since an event-assigned parameter may
 move them.
 
+After a crossing, the comparison's side is held on the side it crossed to (its value is ~0
+there, of either sign by round-off) until the value is on that side by itself, a jump moves
+it, or the value goes back past 0 by more than 64 eps of `|lhs| + |rhs|` (or of what it
+moves over 64 eps of the time, if more, for a comparison with 0). The last case is a
+value that touched the boundary and turned back (a treatment that makes the load fall at
+once): the side then follows the value, so the next crossing is seen. The held side's watch
+is at that distance, so the solver stops where it is released.
+
 Per event, the run carries `was_true` (the condition's last status) and, for `once`, `armed`.
 
 ### 5.2 Settling an instant
