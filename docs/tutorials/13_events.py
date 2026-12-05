@@ -51,6 +51,7 @@ param CL=2, V=20, D=100, Cmin=1, n=0, tfirst=0
 d_t(A) = -CL/V*A
 A(0) = 100
 observable C = A/V
+observable first = tfirst
 
 event redose when A/V < Cmin:
     A = A + D
@@ -229,6 +230,19 @@ for mode in ("forward", "reverse"):
     assert np.max(np.abs(d - closed)) < 1e-6 * np.max(np.abs(closed))
 
 # %% [markdown]
+# Outputs that read a parameter set by an event follow it over time, with derivatives. The
+# first trough comes at t1 = ln(5) V/CL, so d t1 / d CL = -t1/CL:
+
+# %%
+f = redose.simulator(outputs=["first"], rtol=1e-10, atol=1e-12).function(
+    tq.Scenario(times=[30.0]), wrt=["CL"]
+)
+d_first = float(jax.grad(lambda v: f(v)["first"][0])(f.x0)[0])
+t1 = np.log(5) * 20 / 2
+print(f"d t1/d CL = {d_first:.6f} (closed form {-t1 / 2:.6f})")
+assert abs(d_first + t1 / 2) < 1e-6 * t1
+
+# %% [markdown]
 # ## What this buys you
 #
 # - A dose, a switch or a jump that happens **at a level** is one block of the model, with
@@ -241,5 +255,4 @@ for mode in ("forward", "reverse"):
 #
 # **Limits.** An event cannot be delayed (no "60 minutes after the trough"); a condition
 # cannot use `==`; the native backend refuses models with events (the JAX backend runs
-# them); simulator outputs that read a parameter set by events are refused for now (use
-# `solve`). See the [Events](../guide/events.md) guide page.
+# them). See the [Events](../guide/events.md) guide page.

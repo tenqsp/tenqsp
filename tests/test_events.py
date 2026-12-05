@@ -507,10 +507,27 @@ def test_the_native_backend_refuses_events():
     assert "events" in unsupported(tq.Model.from_text(ON_DEMAND).compile(), "forward")
 
 
-def test_simulator_outputs_that_read_event_parameters_are_refused():
-    text = REDOSE + "observable doses = n\nobservable C = A/V\n"
-    sim = tq.Model.from_text(text).simulator(outputs=["doses"])
-    with pytest.raises(NotImplementedError, match="Output 'doses' reads 'n', set by events"):
-        sim.function(tq.Scenario(times=[10.0, 40.0]), wrt=["CL"])
-    ok = tq.Model.from_text(text).simulator(outputs=["C"])  # states only: fine
-    ok.function(tq.Scenario(times=[10.0, 40.0]), wrt=["CL"])
+@pytest.mark.parametrize("mode", [False, "forward", "reverse"])
+def test_simulator_outputs_follow_the_parameters_events_set(mode):
+    """Observables of a counter and of the time of the first trough, through sim.function:
+    the values over time, and (closed form) t1 = V/CL ln(A0/(V Cmin)), so
+    d t1/d CL = -t1/CL and d t1/d V = (ln(A0/(V Cmin)) - 1)/CL."""
+    import jax
+    import jax.numpy as jnp
+
+    text = REDOSE + "observable doses = n\nobservable first = tfirst\nobservable C = A/V\n"
+    m = tq.Model.from_text(text)
+    times = [10.0, 40.0, 90.0]
+    ref = m.solve((0, 100), times=times, **TIGHT)
+    sim = m.simulator(outputs=["doses", "first", "C"], **TIGHT)
+    f = sim.function(tq.Scenario(times=times), wrt=["CL", "V"], derivatives=mode)
+    x = jnp.asarray(f.x0)
+    out = f(x)
+    np.testing.assert_array_equal(out["doses"], ref["n"])
+    np.testing.assert_allclose(out["first"], ref["tfirst"], rtol=1e-9)
+    if mode:
+        jac = jax.jacfwd if mode == "forward" else jax.jacrev
+        d = np.asarray(jac(lambda v: f(v)["first"])(x))[-1]
+        t1 = 20 / 2 * np.log(5)
+        np.testing.assert_allclose(d, [-t1 / 2, (np.log(5) - 1) / 2], rtol=1e-6)
+        np.testing.assert_array_equal(np.asarray(jac(lambda v: f(v)["doses"])(x)), 0.0)

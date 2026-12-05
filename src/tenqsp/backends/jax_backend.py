@@ -1161,6 +1161,8 @@ def _program(
                     },
                 }
             n_events = s["n_events"] + jnp.where(at_event, 1, 0)
+            rows = jnp.arange(t_out.shape[0])
+            written = (rows >= s["i_out"]) & (rows < r.i_out)  # this segment's outputs
             status = jnp.where(at_event, OK, r.status)
             status = jnp.where(n_events > MAX_EVENTS, TOO_MANY_EVENTS, status)
             status = jnp.where(rec["n"] > EXTINCTION_RECORDS, TOO_MANY_EXTINCTIONS, status)
@@ -1177,6 +1179,16 @@ def _program(
                 "fresh": ok,  # a new boundary segment starts: aim again there
                 "ys": r.ys,
                 "i_out": r.i_out,
+                **(
+                    {"ths": jnp.where(written[:, None], th_run, s["ths"])}
+                    if NE and cm.assigned_params
+                    else {}
+                ),
+                **(
+                    {"thds": jnp.where(written[:, None, None], thd, s["thds"])}
+                    if NE and cm.assigned_params and P
+                    else {}
+                ),
                 "status": status,
                 "a_fail": jnp.where(ok | at_event, s["a_fail"], a),
                 "t_switch": jnp.where(switched, r.t, s["t_switch"]),
@@ -1211,6 +1223,16 @@ def _program(
             "fresh": jnp.bool_(True),
             "ys": jnp.full((t_out.shape[0], n_all * (1 + P)), jnp.nan),
             "i_out": zero,
+            **(
+                {"ths": jnp.zeros((t_out.shape[0], theta.shape[0]))}
+                if NE and cm.assigned_params
+                else {}
+            ),
+            **(
+                {"thds": jnp.zeros((t_out.shape[0], P, theta.shape[0]))}
+                if NE and cm.assigned_params and P
+                else {}
+            ),
             "status": jnp.select(
                 [bad_arrival, bad_regimen, sw_over], [BAD_ARRIVAL, BAD_REGIMEN, SWITCH_CAPACITY], OK
             ).astype(jnp.int64),
@@ -1295,6 +1317,10 @@ def _program(
         last = (t_out == t1)[:, None] & (jnp.arange(t_out.shape[0]) >= s["i_out"])[:, None]
         z_last = jnp.concatenate([s["z"], s["zs"].reshape(-1)]) if P else s["z"]
         ys = jnp.where(last, z_last, s["ys"])
+        if NE and cm.assigned_params:  # theta in force at each output (parameters events set)
+            s["ths"] = jnp.where(last, s["theta"], s["ths"])
+            if P:
+                s["thds"] = jnp.where(last[:, :, None], s["thd"], s["thds"])
         return {**s, "ys": ys, "t": s["a"], "b_amount": b_amount}
 
     jitted = jax.jit(program)

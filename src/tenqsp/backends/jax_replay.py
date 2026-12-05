@@ -166,7 +166,7 @@ def replay(
     if dose_amounts is not None and rec.run.model_doses:
         raise ValueError("The model's own doses take their amounts from the parameters.")
     program = _replay_program(cm, rec.run.model_doses)
-    ys = program(
+    ys, _ = program(
         th,
         rec.steps,
         rec.segs,
@@ -210,6 +210,11 @@ def _replay_program(cm: CompiledModel, model_doses: bool):
     thr = np.array([g.threshold for g in groups], dtype=np.float64)
     E = len(cm.switch_events)
     NE, NA = len(cm.events), len(cm.event_atoms)
+    AP = bool(cm.assigned_params)  # keep theta per step only if events set parameters
+
+    def kept(th):
+        return th if AP else th[:0]
+
     floor_slot = np.array(cm.floor_slots, dtype=np.int64)
 
     def program(
@@ -423,8 +428,9 @@ def _replay_program(cm: CompiledModel, model_doses: bool):
                 jnp.where(valid, Dn, D), jnp.where(valid, t_new, t), a, z_next, a_next, th_cur,
                 th_next,
             )  # fmt: skip
-            # what the outputs read (``dense``: rows 0 to MAX_ORDER), not the whole array
-            return new, (Dn[: MAX_ORDER + 1], t_new, h_abs, order_next)
+            # what the outputs read (``dense``: rows 0 to MAX_ORDER), not the whole array, and
+            # the theta in force on the step (parameters events set)
+            return new, (Dn[: MAX_ORDER + 1], t_new, h_abs, order_next, kept(th_cur))
 
         y0 = cm._y0_impl(theta, geom)
         if y_start is not None:  # a given starting state: fixed, as in the run
@@ -471,7 +477,7 @@ def _replay_program(cm: CompiledModel, model_doses: bool):
 
             def skip(c, x):
                 D, t = c[0], c[1]
-                return c, (D[: MAX_ORDER + 1], t, jnp.ones_like(t), x[2])
+                return c, (D[: MAX_ORDER + 1], t, jnp.ones_like(t), x[2], kept(c[5]))
 
             used = x[0] < n_total
             row0 = (
@@ -507,6 +513,7 @@ def _replay_program(cm: CompiledModel, model_doses: bool):
                     jnp.broadcast_to(t, (B,)),
                     jnp.ones(B),
                     xb[2],
+                    jnp.broadcast_to(kept(c[5]), (B, kept(c[5]).shape[0])),
                 )
 
             return when(xb[0][0] < n_total, lambda c, xb: jax.lax.scan(step, c, xb), skip, c, xb)
@@ -514,8 +521,8 @@ def _replay_program(cm: CompiledModel, model_doses: bool):
         t0 = jnp.asarray(t0, dtype=jnp.float64)
         init = (D_init, t0, t0, z0, t0, theta, theta)
         xs_b = jax.tree.map(lambda v: v.reshape(S // B, B, *v.shape[1:]), xs)
-        (_, _, _, z_final, *_), out_b = jax.lax.scan(jax.checkpoint(block), init, xs_b)
-        Ds, ts, hs, os = jax.tree.map(lambda v: v.reshape(S, *v.shape[2:]), out_b)
+        (_, _, _, z_final, _, _, th_final), out_b = jax.lax.scan(jax.checkpoint(block), init, xs_b)
+        Ds, ts, hs, os, ths = jax.tree.map(lambda v: v.reshape(S, *v.shape[2:]), out_b)
 
         def output(j):
             k = jnp.maximum(out_step[j], 0)
@@ -523,7 +530,12 @@ def _replay_program(cm: CompiledModel, model_doses: bool):
             inside = dense(Ds[k], ts[k], hs[k], os[k], tau)
             return jnp.where(out_step[j] >= 0, inside, z_final)
 
-        return jax.vmap(output)(jnp.arange(t_out.shape[0]))
+        ys = jax.vmap(output)(jnp.arange(t_out.shape[0]))
+        if not AP:
+            return ys, None
+        # the theta in force at each output: its step's, or the run's last (at the end)
+        k = jnp.maximum(out_step, 0)
+        return ys, jnp.where((out_step >= 0)[:, None], ths[k], th_final)
 
     jitted = jax.jit(program)
     cm._lazy[key] = jitted

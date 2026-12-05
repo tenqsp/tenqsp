@@ -127,9 +127,9 @@ when tot > 10:
   each time.
 - The [ledger](simulation.md) books what each event adds to or removes from a state under
   `"event <name>"`, so the balances still close.
-- A simulator's outputs (`sim.function`, `sim.batch`) do not yet follow parameters that
-  events change: an output that reads one is refused, with the reason. States and outputs
-  of states are fine; `solve` returns the parameters themselves.
+- A simulator's outputs (`sim.function`, `sim.batch`) that read a parameter set by events
+  (an observable `doses = n`, `first = tfirst`) use its value in force at each output time,
+  with derivatives: the time of the first trough moves with CL.
 
 [Tutorial 13](../tutorials/13_events.ipynb) works through dosing at a trough, a switch that
 stays on, and cell division, each against a closed form.
