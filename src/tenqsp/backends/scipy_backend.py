@@ -51,6 +51,7 @@ from tenqsp._threads import limited
 from tenqsp.compile import CompiledModel, _time
 from tenqsp.ledger import build_ledger
 from tenqsp.lower import CompileError
+from tenqsp.regimen import check_at_dose, marked_times, output_rows
 from tenqsp.results import Solution
 
 METHODS = ("BDF", "Radau")
@@ -193,6 +194,7 @@ def solve(
     regimen=None,
     initial=None,
     max_steps: int = 100_000,
+    at_dose: str = "after",
 ) -> Solution:
     """Integrate a compiled model.
 
@@ -225,6 +227,10 @@ def solve(
         At most this many solver steps per segment (between doses, switches and events), as
         on the JAX backend; more raises ``SolverError`` instead of crawling on with
         tiny steps (typically tolerances near rounding for a fast process).
+    at_dose
+        An output at a dose time: ``"after"`` the doses there (default), ``"before"`` them,
+        or ``"both"`` (two rows, before then after; ``sol.times`` repeats the time). A time
+        in ``times`` given as ``tq.before(12)`` is read before the doses whatever this is.
     """
     if method not in METHODS:
         hint = (
@@ -243,18 +249,20 @@ def solve(
     th = np.array(cm._th(cm.theta(params) if theta is None else theta))
     cm.check_values(th)
     slot = cm.plan.switch_slot  # segment time of conditions on time (ADR 0006)
-    t_out = np.linspace(t0, t1, 201) if times is None else np.asarray(times, dtype=np.float64)
-    if t_out.ndim != 1 or t_out.size == 0:
-        raise ValueError("times must be a non-empty list of numbers.")
-    if np.any(np.diff(t_out) < 0):
+    if times is None:
+        t_req, before_req = np.linspace(t0, t1, 201), np.zeros(201, dtype=bool)
+    else:
+        if np.ndim(times) != 1 or np.size(times) == 0:
+            raise ValueError("times must be a non-empty list of numbers.")
+        t_req, before_req = marked_times(times)
+    if np.any(np.diff(t_req) < 0):
         raise ValueError("times must be in increasing order.")
-    if t_out[0] < t0 or t_out[-1] > t1:
+    if t_req[0] < t0 or t_req[-1] > t1:
         raise ValueError(f"times must lie within t_span {t0, t1}.")
-    # a time given twice gets a row each (as on the JAX backend): solved once, then repeated
-    t_out, t_rows = np.unique(t_out, return_inverse=True)
+    check_at_dose(at_dose)
     n = cm.n_states
     if n == 0:  # a model given by formulas of t: the formulas at the output times, no solver
-        return _formulas(cm, t_out[t_rows], th, method, rtol, atol, max_step, regimen, initial)
+        return _formulas(cm, t_req, th, method, rtol, atol, max_step, regimen, initial)
     n_q = len(cm.ledger_entries) if ledger else 0
     atol_states = np.asarray(atol, dtype=np.float64)
     if atol_states.ndim > 1 or atol_states.size not in (1, n) or np.any(atol_states <= 0):
@@ -323,6 +331,14 @@ def solve(
             infused.append((ts, min(te, t1), target, rate, f))
             infusion_rates.append((ts, te, index, rate * f / measure[index]))
 
+    # the output rows: a time given twice gets a row each (as on the JAX backend), solved
+    # once; a row at a dose time is read after its doses, or before them (``at_dose``)
+    t_rows_req, before_rows = output_rows(t_req, before_req, at_dose, events)
+    pairs = np.stack([t_rows_req, before_rows.astype(np.float64)], axis=1)
+    pairs_u, t_rows = np.unique(pairs, axis=0, return_inverse=True)
+    t_rows = np.ravel(t_rows)
+    t_out, out_before = pairs_u[:, 0], pairs_u[:, 1] > 0
+
     y = np.asarray(cm.initial_state(th), dtype=np.float64)
     if initial is not None:
         start = np.asarray(initial, dtype=np.float64)
@@ -352,7 +368,8 @@ def solve(
     def jacobian(t, y):
         return cm.sparse_jacobian(t, y[:n], th, ledger=ledger)
 
-    y = apply(t0, np.concatenate([y, np.zeros(n_q)]))
+    y_before_t0 = np.concatenate([y, np.zeros(n_q)])  # before the doses at the start
+    y = apply(t0, y_before_t0.copy())
     groups = cm.extinction_groups
     armed = [False] * len(groups)
     died = [False] * len(groups)
@@ -477,7 +494,24 @@ def solve(
     edges = {x for ts, te, _, _ in infusion_rates for x in (ts, te) if t0 < x < t1}
     stops = sorted({td for td in events if t0 < td <= t1} | set(switches) | edges)
     bounds = [t0, *[s for s in stops if s < t1], t1]
-    out_t, out_y, messages = [], [], []
+    messages = []
+    # outputs, by row of (t_out, out_before); a row before the doses at a segment's end is
+    # written there, before they are applied
+    Z_out = np.full((t_out.size, n + n_q), np.nan)
+    written = np.zeros(t_out.size, dtype=bool)
+    first = out_before & (t_out == t0)
+    Z_out[first], written[first] = y_before_t0, True
+
+    def put(rows, ts, ys):  # rows whose time is among ts (ascending), from ys (variables, ts)
+        rows = rows & np.isin(t_out, ts)
+        Z_out[rows] = ys[:, np.searchsorted(ts, t_out[rows])].T
+        written[rows] = True
+
+    def so_far():  # (times, outputs) written so far, in time order (for error messages)
+        k = np.nonzero(written)[0]
+        k = k[np.argsort(t_out[k], kind="stable")]
+        return [t_out[k]], [Z_out[k]]
+
     removed: list[tuple[float, str, float]] = []  # (time, member, -amount) at extinctions
     extinctions: list[tuple[float, str]] = []
     stats = {"nfev": 0, "njev": 0, "nlu": 0, "segments": 0, "extinctions": 0, "events": 0}
@@ -512,6 +546,7 @@ def solve(
     start = time.perf_counter()
     order = ordering(cm)  # the LU's ordering method, chosen at the first factorization
     for a, b in zip(bounds[:-1], bounds[1:], strict=True):
+        seg_a = a
         if slot is not None:
             th[slot] = 0.5 * (a + b)  # conditions on time are constant on (a, b)
         if infusion_rates:
@@ -524,7 +559,12 @@ def solve(
         if events_:
             aim_events(a, y)
         while True:  # integrate [a, b], stopping at each group, switch or event crossing
-            wanted = t_out[(t_out >= a) & (t_out < b)]
+            # rows passed over at an event (within round-off of its time): just after it
+            late = ~written & (t_out < a)
+            Z_out[late], written[late] = y, True
+            # rows before the doses at this segment's start were written at the last one's end
+            sel = ~written & (t_out >= a) & (t_out < b) & ~(out_before & (t_out == seg_a))
+            wanted = np.unique(t_out[sel])
             t_eval = np.concatenate([wanted, [b]])
             atoms = watched_atoms() if events_ else []
             watch = (
@@ -564,7 +604,7 @@ def solve(
                 if not hint:
                     hint = dose_hint(doses, b, float(np.min(atol_states)))
                 if not hint:
-                    hint = _tails_so_far(cm, out_t, out_y, a, y, res, atol_states, th)
+                    hint = _tails_so_far(cm, *so_far(), a, y, res, atol_states, th)
                 why = str(res.message).rstrip()
                 if hint and not why.endswith("."):
                     why += "."
@@ -573,9 +613,10 @@ def solve(
                 )
             stats["segments"] += 1
             if res.status != 1:  # reached b
-                out_t.append(res.t[:-1])
-                out_y.append(res.y[:, :-1].T)
+                put(sel, wanted, np.asarray(res.y)[:, :-1])
                 y = res.y[:, -1].copy()
+                at_b = ~written & out_before & (t_out == b)  # before the doses at b
+                Z_out[at_b], written[at_b] = y, True
                 break
             # stopped at an event (group or switch): the earliest one
             i, te = min(
@@ -586,8 +627,7 @@ def solve(
             t_seg = np.asarray(res.t, dtype=np.float64)
             y_seg = np.asarray(res.y, dtype=np.float64).reshape(len(y), t_seg.size)
             keep = t_seg < te - 4 * EPS * abs(te)  # at the event time: after it
-            out_t.append(t_seg[keep])
-            out_y.append(y_seg[:, keep].T)
+            put(sel, t_seg[keep], y_seg[:, keep])
             y = res.y_events[i][0].copy()
             n_events += 1
             if n_events > MAX_EVENTS:
@@ -642,27 +682,40 @@ def solve(
     if slot is not None:
         th[slot] = np.nan  # outputs: conditions on time use each output time itself
     th[cm.floor_slots] = np.nan  # outputs: floors decided by the totals
-    if t_out[-1] == t1:
-        out_t.append(np.array([t1]))
-        out_y.append(y[None, :])
+    end = ~written & (t_out == t1)  # after the doses at the end
+    Z_out[end], written[end] = y, True
+    assert written.all(), "an output row was not written"
     stats["wall_seconds"] = time.perf_counter() - start
-    T = np.concatenate(out_t)
-    Z = np.concatenate(out_y) if out_y else np.zeros((0, n + n_q))
-    if T.size == t_out.size and t_rows.size != t_out.size:
-        T, Z = T[t_rows], Z[t_rows]
+    T, Z, T_before = t_out[t_rows], Z_out[t_rows], out_before[t_rows]
     Y = Z[:, :n]
     for _, p in path:  # parameters set by events: outputs read the values in force then
         if slot is not None:
             p[slot] = np.nan
         p[cm.floor_slots] = np.nan
     book = (
-        build_ledger(cm, T, Y, Z[:, n:], th, y_initial, given, t0, removed, infused, jumps, path)
+        build_ledger(
+            cm,
+            T,
+            Y,
+            Z[:, n:],
+            th,
+            y_initial,
+            given,
+            t0,
+            removed,
+            infused,
+            jumps,
+            path,
+            before=T_before,
+        )
         if ledger
         else None
     )
     th_run = th.copy()
     th_run[: cm.params.size] = th_start[: cm.params.size]  # the run's own values
-    sol = _solution(cm, T, Y, th_run, method, stats, messages, book, extinctions, fired, path)
+    sol = _solution(
+        cm, T, Y, th_run, method, stats, messages, book, extinctions, fired, path, T_before
+    )
     sol.doses = doses
     sol.infusions = [(float(a), float(b), tg, float(r * f)) for a, b, tg, r, f in infused]
     user_atol = float(atol_states) if atol_states.ndim == 0 else atol_states.copy()
@@ -757,12 +810,17 @@ def _switch_events(cm: CompiledModel, direction: np.ndarray, th, n: int) -> list
     return out
 
 
-def theta_rows(path, T) -> np.ndarray:
+def theta_rows(path, T, before=None) -> np.ndarray:
     """Theta at each output time, from ``path`` (``(from time, theta)``, in order); at an
-    event time the values just after it, as the state."""
+    event time the values just after it, as the state, except on a row read before the doses
+    at its time (``before``), which the events there (after the doses) have not reached."""
     starts = np.array([t for t, _ in path])
-    starts = starts - 4 * EPS * np.abs(starts)  # an output at the event time: after it
-    which = np.searchsorted(starts, np.asarray(T), side="right") - 1
+    T = np.asarray(T)
+    after = starts - 4 * EPS * np.abs(starts)  # an output at the event time: after it
+    which = np.searchsorted(after, T, side="right") - 1
+    if before is not None and np.any(before):
+        ahead = starts + 4 * EPS * np.abs(starts)  # a before row at the event time: not yet
+        which = np.where(before, np.searchsorted(ahead, T, side="left") - 1, which)
     stack = np.stack([p for _, p in path])
     return stack[np.clip(which, 0, len(path) - 1)]
 
@@ -955,6 +1013,7 @@ def _solution(
     extinctions=(),
     fired=(),
     path=None,
+    before=None,
 ) -> Solution:
     states = {}
     for name in cm.layout.names:
@@ -963,7 +1022,7 @@ def _solution(
     observables, obs_axes = {}, {}
     parameters = {}
     if path is not None and len(path) > 1:  # parameters set by events, at each output time
-        rows = theta_rows(path, T)
+        rows = theta_rows(path, T, before)
         for name in sorted(cm.assigned_params):
             parameters[name] = rows[:, cm.params.index[name].start].copy()
     if cm.observable_exprs:

@@ -408,6 +408,7 @@ def bdf(
     ys=None,
     i_out=0,
     out_before=jnp.inf,
+    out_at_end=None,
     events: Callable | None = None,
     event_dir=None,
     record: dict | None = None,
@@ -429,7 +430,8 @@ def bdf(
     Segments of a longer run share one output buffer: ``ys`` (rows already written are kept)
     and ``i_out`` (the next row to write); only output times strictly before ``out_before``
     are written (a time on a segment boundary belongs to the next segment, after its
-    doses).
+    doses), except the rows ``out_at_end`` marks (a bool per output time): those at
+    ``out_before`` itself are written here, the state before the doses there.
 
     ``events(t, y)`` returns the values of terminal events, watched as ``solve_ivp`` does:
     ``event_dir`` +1 counts upward crossings only, -1 downward only, 0 both. After each
@@ -712,7 +714,10 @@ def bdf(
         def out_cond(s):
             i = s[0]
             tau = t_out[jnp.minimum(i, T - 1)]
-            return (i < T) & (tau <= t_new) & (tau < out_limit)
+            ok = tau < out_limit
+            if out_at_end is not None:  # a row read before the doses at the segment's end
+                ok = ok | (out_at_end[jnp.minimum(i, T - 1)] & (tau <= out_before) & (tau < t_lim))
+            return (i < T) & (tau <= t_new) & ok
 
         row = rec_base + c.n_steps  # this step's row in the record
 

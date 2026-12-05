@@ -443,3 +443,77 @@ def _cell(x):
         return None
     v = float(x)
     return None if math.isnan(v) else v
+
+
+# ----------------------------------------------------------------------- outputs at doses
+
+AT_DOSE = ("after", "before", "both")
+
+
+def check_at_dose(at_dose) -> None:
+    """Refuse an ``at_dose`` that is not one of ``AT_DOSE``."""
+    if at_dose not in AT_DOSE:
+        raise ValueError(
+            f"at_dose must be one of {', '.join(map(repr, AT_DOSE))}, not {at_dose!r}."
+        )
+
+
+DOSE_TIME_RTOL = 1e-9  # a grid time this close to a dose time is taken as the dose time
+
+
+class before(float):  # noqa: N801 - reads as a marker in times=[...]
+    """An output time read just **before** the doses there: ``times=[0, tq.before(12), 12]``
+    gives the trough and the peak at 12. A time within about 1e-9 (relative) of a dose time
+    counts as the dose time. At a time with no dose, the same as the plain time."""
+
+    def __repr__(self) -> str:
+        return f"before({float(self):g})"
+
+
+def marked_times(times) -> tuple[np.ndarray, np.ndarray]:
+    """``(t, before)``: the times as numbers and which of them are ``tq.before``."""
+    items = list(np.ravel(np.asarray(times, dtype=object))) if np.ndim(times) else [times]
+    mask = np.array([isinstance(x, before) for x in items], dtype=bool)
+    t = np.array([float(x) for x in items], dtype=np.float64)
+    for i in np.nonzero(mask)[0]:
+        if i + 1 < t.size and t[i + 1] == t[i] and mask[i] and not mask[i + 1]:
+            continue
+        if i > 0 and t[i - 1] == t[i] and not mask[i - 1]:
+            raise ValueError(
+                f"times: tq.before({t[i]:g}) comes after {t[i]:g}; list the value before the "
+                "doses first (the trough, then the peak)."
+            )
+    return t, mask
+
+
+def output_rows(t, mask, at_dose: str, dose_times) -> tuple[np.ndarray, np.ndarray]:
+    """The output rows of a run, ``(times, before)``: ``at_dose="after"`` (the default)
+    reports a dose time after its doses, except times marked ``tq.before``; ``"before"``
+    reports every time before the doses there; ``"both"`` gives two rows at each dose time
+    on the grid, before then after. Marked times, and every time unless ``"after"``, within
+    ``DOSE_TIME_RTOL`` of a dose time are moved onto it."""
+    check_at_dose(at_dose)
+    t = np.asarray(t, dtype=np.float64).copy()
+    mask = np.asarray(mask, dtype=bool).copy()
+    dt = np.unique(np.asarray(list(dose_times), dtype=np.float64))
+    if dt.size and (at_dose != "after" or mask.any()):
+        j = (
+            np.clip(np.searchsorted(dt, t), 1, dt.size - 1)
+            if dt.size > 1
+            else np.zeros(t.size, int)
+        )
+        lo, hi = dt[j - 1] if dt.size > 1 else dt[j], dt[j]
+        near = np.where(np.abs(t - lo) < np.abs(t - hi), lo, hi)
+        close = np.abs(t - near) <= DOSE_TIME_RTOL * np.maximum(1.0, np.abs(near))
+        move = close & ((at_dose != "after") | mask)
+        t[move] = near[move]
+    if at_dose == "before":
+        mask[:] = True
+    elif at_dose == "both":  # each row at a dose time becomes two: before, then after
+        pair = np.isin(t, dt)
+        t = np.repeat(t, np.where(pair, 2, 1))
+        mask = np.concatenate(
+            [[True, False] if p else [m] for p, m in zip(pair, mask, strict=True)]
+        )
+        mask = mask.astype(bool) if mask.size else np.zeros(0, dtype=bool)
+    return t, mask

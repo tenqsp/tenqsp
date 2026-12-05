@@ -103,6 +103,7 @@ def build_ledger(
     infusions=(),
     jumps=(),
     path=None,
+    before=None,
 ) -> Ledger:
     """Assemble a ``Ledger`` from a solve: output times ``T``, states ``Y``, cumulative
     channel amounts ``Q`` (one column per entry of ``cm.ledger_entries``), the initial state
@@ -118,7 +119,18 @@ def build_ledger(
 
     ``jumps`` are the changes events made, ``(time, state, amount added, label)``, booked
     under the label (kind "event"); with parameters set by events, ``path`` gives theta from
-    each time on, and the rates at each output time use the values then."""
+    each time on, and the rates at each output time use the values then.
+
+    ``before`` marks output rows read just before the doses at their time (``at_dose``):
+    there a dose, and what events and extinctions did at that moment, are not counted yet."""
+    pre = np.zeros(np.shape(T), dtype=bool) if before is None else np.asarray(before, dtype=bool)
+
+    def since(td):  # rows at or after td (a row before the doses at td: not yet)
+        return (T >= td) & ~(pre & (T == td))
+
+    def since_event(te):
+        return (T >= _after(te)) & ~(pre & (T == te))
+
     initial = {k: float(v) for k, v in cm.amounts(y_initial, th).items()}
     amount = cm.amounts(Y, th)
     moved: dict[str, dict[str, np.ndarray]] = {n: {} for n in cm.layout.names}
@@ -132,7 +144,7 @@ def build_ledger(
             R = np.asarray(
                 [
                     cm._ledger(_time(t), np.asarray(y), np.asarray(r), cm.geom)
-                    for t, y, r in zip(T, Y, theta_rows(path, T), strict=True)
+                    for t, y, r in zip(T, Y, theta_rows(path, T, pre), strict=True)
                 ]
             )
         else:
@@ -149,9 +161,9 @@ def build_ledger(
         given = np.zeros_like(T)
         for td, tg, a, f in doses:
             if tg == target:
-                given = given + np.where(T >= td, a, 0.0)
+                given = given + np.where(since(td), a, 0.0)
                 if f != 1.0:
-                    lost[tg] = lost.get(tg, 0.0) + np.where(T >= td, (f - 1.0) * a, 0.0)
+                    lost[tg] = lost.get(tg, 0.0) + np.where(since(td), (f - 1.0) * a, 0.0)
         moved[target]["doses"] = given
         kinds[target]["doses"] = "dose"
     for target in dict.fromkeys(tg for _, _, tg, _, _ in infusions):
@@ -176,7 +188,7 @@ def build_ledger(
         gone = np.zeros_like(T)
         for te, tg, a in removed:
             if tg == target:
-                gone = gone + np.where(T >= _after(te), a, 0.0)
+                gone = gone + np.where(since_event(te), a, 0.0)
         moved[target]["extinction"] = gone
         kinds[target]["extinction"] = "extinction"
     for label in dict.fromkeys(lb for *_, lb in jumps):
@@ -184,7 +196,7 @@ def build_ledger(
             added = np.zeros_like(T)
             for te, tg, a, lb in jumps:
                 if tg == target and lb == label:
-                    added = added + np.where(T >= _after(te), a, 0.0)
+                    added = added + np.where(since_event(te), a, 0.0)
             moved[target][label] = added
             kinds[target][label] = "event"
     return Ledger(t=T, initial=initial, amount=amount, moved=moved, rates=rates, kinds=kinds, t0=t0)
