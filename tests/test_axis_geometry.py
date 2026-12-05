@@ -246,7 +246,7 @@ def test_the_text_python_api_json_latex_and_explain():
     assert tq.Model.from_text(m.to_text()).to_ir() == m.to_ir()
     ir = m.to_ir()
     d = json.loads(ir.to_json())
-    assert d["ir_version"] == "0.12" and d["axes"][0]["geometry"] == "spherical"
+    assert d["ir_version"] == "0.13" and d["axes"][0]["geometry"] == "spherical"
     assert type(ir).from_json(ir.to_json()) == ir
     py = tq.Model("s")
     r = py.axis("r", 0, 200, 10, geometry="spherical")

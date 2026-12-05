@@ -64,7 +64,7 @@ _ERROR_CONST = _KAPPA * _GAMMA + 1 / np.arange(1, MAX_ORDER + 2)
 
 # statuses
 OK, TOO_SMALL_STEP, TOO_MANY_STEPS, EVENT = 0, 1, 2, 3
-NOT_FINITE = 9  # 4-8 are the JAX backend's (jax_backend.py)
+NOT_FINITE = 9  # 4-8, 10 and 11 are the JAX backend's (jax_backend.py)
 STATUS_TEXT = {
     OK: "reached the end",
     TOO_SMALL_STEP: "required step size is less than spacing between numbers",
@@ -703,7 +703,10 @@ def bdf(
         else:  # no events: nothing to locate (and nothing to index)
             any_event = jnp.bool_(False)
             ev_k, t_ev, y_ev, s_ev = jnp.int64(-1), jnp.asarray(jnp.inf), jnp.zeros(n), c.s_event
-        out_limit = jnp.minimum(out_before, t_ev)
+        # an output at the event time (to 4 units of round-off, as scipy's root finder) is
+        # the next segment's: the state just after the event, as at a dose
+        t_lim = jnp.where(jnp.isfinite(t_ev), t_ev - 4 * EPS * jnp.abs(t_ev), t_ev)
+        out_limit = jnp.minimum(out_before, t_lim)
 
         # outputs passed by this step, from the interpolant as scipy builds it after step()
         def out_cond(s):

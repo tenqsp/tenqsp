@@ -112,6 +112,14 @@ def record(
         out = jax.block_until_ready(program(**run.args, **extra))
         jb._check(cm, out, run)
         n_steps, n_segments = int(out["n_steps"]), int(out["segments"])
+        if cm.events and int(np.max(np.asarray(out["segs"]["rounds"]), initial=0)) > (
+            jb.REPLAY_ROUNDS + 1
+        ):
+            raise NotImplementedError(
+                f"Events triggered each other in more than {jb.REPLAY_ROUNDS} rounds at one "
+                "instant; reverse derivatives do not follow that far: use "
+                "derivatives='forward'."
+            )
         if max(n_steps, n_segments) <= capacity:
             break
         capacity = jb.slots(max(n_steps, n_segments))  # once more, with room for this run
@@ -201,6 +209,7 @@ def _replay_program(cm: CompiledModel, model_doses: bool):
     members = np.array([g.members for g in groups], dtype=bool).reshape(G, n)
     thr = np.array([g.threshold for g in groups], dtype=np.float64)
     E = len(cm.switch_events)
+    NE, NA = len(cm.events), len(cm.event_atoms)
     floor_slot = np.array(cm.floor_slots, dtype=np.int64)
 
     def program(
@@ -244,15 +253,32 @@ def _replay_program(cm: CompiledModel, model_doses: bool):
         cands = jnp.concatenate([b_time, i_start, i_stop, sw, jnp.atleast_1d(t1)])
         W = measure[None, :] * members
 
-        def event_value(k, t, y, th):  # the program's events: group totals, then switches
-            v = W @ y - thr
+        def event_value(k, t, y, th):  # the program's events: group totals, switches, then
+            # the comparisons of event conditions
+            parts = [W @ y - thr]
             if E:
-                v = jnp.concatenate([v, cm._switch_impl(t, y, th, geom)])
-            return v[jnp.maximum(k, 0)]
+                parts.append(cm._switch_impl(t, y, th, geom))
+            if NA:
+                parts.append(cm._event_values_impl(t, y, th, geom))
+            return jnp.concatenate(parts)[jnp.maximum(k, 0)]
 
-        def segment(k):  # theta, infusion input and start of segment k
+        def events_at(k, z, th, t):
+            """The events that fired at the end of segment k, round by round, then the groups
+            they pushed below their thresholds (as the run: ``jax_backend.settle_map``)."""
+            for r in range(jb.REPLAY_ROUNDS):
+                for j in range(NE):
+                    z_new, th_new = cm._event_jump_impl(j, t, z, th, geom)
+                    f = segs["fires"][k, r, j]
+                    z = jnp.where(f, z_new, z)
+                    th = jnp.where(f, th_new, th)
+            if G:
+                z = jnp.where(jnp.any(segs["zero2"][k][:, None] & members, axis=0), 0.0, z)
+            return z, th
+
+        def segment(k, th_run=None):  # theta, infusion input and start of segment k
+            th_run = theta if th_run is None else th_run
             mid = segs["mid"][k]
-            th = theta if slot is None else theta.at[slot].set(mid)
+            th = th_run if slot is None else th_run.at[slot].set(mid)
             if floor_slot.size:  # as the run had them (jax_backend: floored)
                 th = th.at[floor_slot].set(jnp.where(segs["floored"][k], 1.0, 0.0))
             on = (i_start <= mid) & (mid < i_stop)
@@ -296,10 +322,12 @@ def _replay_program(cm: CompiledModel, model_doses: bool):
 
         def body(c, x):
             i, t_rec, order, D_rec, pre, grow, order_next, d = x
-            D, t, a, z_next, a_next = c
+            D, t, a, z_next, a_next, th_cur, th_next = c
             k = jnp.maximum(seg_of[i], 0)
-            th, u = segment(k)
             first = i == segs["first"][k]
+            # the theta in force: the values events set, from the start of the segment
+            th_cur = jnp.where(first, recorded(segs["theta"][k], th_next), th_cur) if NE else th_cur
+            th, u = segment(k, th_cur)
             last = i == segs["first"][k] + segs["nsteps"][k] - 1
             # where the segment starts and ends. A segment ending at a boundary stretches its
             # steps between its (moving) start and end; one ending at an event keeps its
@@ -341,7 +369,7 @@ def _replay_program(cm: CompiledModel, model_doses: bool):
             # moves: seen 0.77 of the true derivative of the second event time otherwise).
             tau = jax.lax.stop_gradient(e_rec) + (a - jax.lax.stop_gradient(a))
             y_tau = dense(Dn, t_new, h_abs, order_next, tau)
-            if G or E:
+            if G or E or NA:
                 ev = segs["ev"][k]
                 # Only the last step of a segment that ends at an event uses what follows. On
                 # every other step tau lies beyond the step, and y_tau extrapolates its
@@ -358,7 +386,11 @@ def _replay_program(cm: CompiledModel, model_doses: bool):
                 norm = jnp.sqrt(jnp.sum(grad_g**2))
                 nudge = EVENT_NUDGE * jnp.max(jnp.abs(y_sg)) / jnp.where(norm == 0, 1.0, norm)
                 y_left = y_sg + side * nudge * grad_g
-                slope = jax.lax.stop_gradient(cm._rhs_impl(tau, y_left, th, geom) + u)
+                # a condition on time and parameters only: read the slope just before in time
+                t_left = tau - jnp.where(
+                    norm == 0, EVENT_NUDGE * jnp.maximum(1.0, jnp.abs(tau)), 0.0
+                )
+                slope = jax.lax.stop_gradient(cm._rhs_impl(t_left, y_left, th, geom) + u)
                 _, rate = jax.jvp(
                     lambda tt, yy: event_value(ev, tt, yy, th),
                     (tau, y_sg),
@@ -380,10 +412,17 @@ def _replay_program(cm: CompiledModel, model_doses: bool):
             z_ev = jnp.where(zeroed, 0.0, y_end)
             z_ev = jnp.where(segs["dosed"][k], apply_doses(z_ev, e_bound), z_ev)  # at its boundary
             z_end = jnp.where(at_event, z_ev, apply_doses(y_end, e))
+            th_end = th_cur
+            if NE:  # then the events of that instant (the time they read moves with e)
+                z_end, th_end = events_at(k, z_end, th_cur, e)
             valid = i < n_total
             z_next = jnp.where(valid & last, z_end, z_next)
             a_next = jnp.where(valid & last, e, a_next)
-            new = (jnp.where(valid, Dn, D), jnp.where(valid, t_new, t), a, z_next, a_next)
+            th_next = jnp.where(valid & last, th_end, th_next)
+            new = (
+                jnp.where(valid, Dn, D), jnp.where(valid, t_new, t), a, z_next, a_next, th_cur,
+                th_next,
+            )  # fmt: skip
             # what the outputs read (``dense``: rows 0 to MAX_ORDER), not the whole array
             return new, (Dn[: MAX_ORDER + 1], t_new, h_abs, order_next)
 
@@ -473,9 +512,9 @@ def _replay_program(cm: CompiledModel, model_doses: bool):
             return when(xb[0][0] < n_total, lambda c, xb: jax.lax.scan(step, c, xb), skip, c, xb)
 
         t0 = jnp.asarray(t0, dtype=jnp.float64)
-        init = (D_init, t0, t0, z0, t0)
+        init = (D_init, t0, t0, z0, t0, theta, theta)
         xs_b = jax.tree.map(lambda v: v.reshape(S // B, B, *v.shape[1:]), xs)
-        (_, _, _, z_final, _), out_b = jax.lax.scan(jax.checkpoint(block), init, xs_b)
+        (_, _, _, z_final, *_), out_b = jax.lax.scan(jax.checkpoint(block), init, xs_b)
         Ds, ts, hs, os = jax.tree.map(lambda v: v.reshape(S, *v.shape[2:]), out_b)
 
         def output(j):

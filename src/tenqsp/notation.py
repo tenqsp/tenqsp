@@ -115,7 +115,7 @@ class NotationError(ModelError):
 # words that start a statement (and so cannot name a formula)
 _KEYWORDS = frozenset(
     "model axis param compartment observable dose flux field transitions extinction "
-    "inflow outflow dirichlet robin zero_flux".split()
+    "inflow outflow dirichlet robin zero_flux when event once".split()
 )
 
 
@@ -200,6 +200,22 @@ def _statements(text: str) -> list[_Statement]:
             depth = 0
         depth = max(depth + _depth_change(line), 0)
     return out
+
+
+def _assignment_sign(text: str) -> int | None:
+    """Position of the first '=' outside brackets that is not part of ==, <=, >= or !=."""
+    d = 0
+    for i, c in enumerate(text):
+        if c in _OPENERS:
+            d += 1
+        elif c in _CLOSERS:
+            d -= 1
+        elif c == "=" and d == 0:
+            before = text[i - 1] if i else ""
+            after = text[i + 1] if i + 1 < len(text) else ""
+            if before not in "=<>!" and after != "=":
+                return i
+    return None
 
 
 def _split_top(text: str, sep: str = ",") -> list[str]:
@@ -602,6 +618,7 @@ class _Reader:
             ("arrival", self.arrival),
             ("observable", self.observable),
             ("extinction", self.extinction),
+            ("event", self.event),
         ]
         for kind, handler in steps:
             if kind == "implied":
@@ -687,6 +704,8 @@ class _Reader:
             return "at"
         if re.match(r"if\b", t):
             return "if"
+        if re.match(rf"(when|once\s+when|event\s+{_NAME}\s+(once\s+)?when)\b", t):
+            return "event"
         if re.match(r"d_t\s*\(", t):
             return "equation"
         if re.match(rf"{_NAME}(\s*\[[^\]]*\])?\s*\(\s*0\s*\)\s*=", t):
@@ -725,8 +744,8 @@ class _Reader:
                 st,
                 "cannot read this statement. A statement starts with a keyword (model, axis, "
                 "param, field, compartment, flux, transitions, inflow, outflow, dose, lag, "
-                "bioavailability, observable, extinction, …), or is an equation d_t(X) = …, a "
-                "value at time 0 X(0) = …, or a named formula name = ….",
+                "bioavailability, observable, extinction, when, …), or is an equation "
+                "d_t(X) = …, a value at time 0 X(0) = …, or a named formula name = ….",
             )
 
     def model_name(self, st: _Statement) -> str | None:
@@ -1837,6 +1856,64 @@ class _Reader:
             group, threshold=_number(thr, "threshold"), name=name, noise_floor=bool(floor)
         )
         self.where_lines[("extinction group", self.m._extinctions[-1].name)] = st
+
+    def event(self, st: _Statement) -> None:
+        """when cond: / event name [once] when cond: / once when cond:, then indented
+        assignments target = value (a compartment, field, slice or scalar parameter)."""
+        no, head_line = st.lines[0]
+        head = re.fullmatch(
+            rf"(?:event\s+({_NAME})\s+)?(once\s+)?when\s+(.+?)\s*:\s*(.*)", head_line.strip()
+        )
+        if not head:
+            raise _Problem(
+                "write an event as 'when condition:' (or 'event name when condition:', "
+                "'once when condition:'), then the assignments on indented lines."
+            )
+        name, once, cond, after = head.groups()
+        if after:
+            raise _Problem("put each assignment of an event on its own indented line.")
+        if len(st.lines) == 1:
+            raise _Problem(
+                "an event needs at least one assignment, on an indented line below it "
+                "(e.g. '    C = C + dose')."
+            )
+        assign = {}
+        for no, line in st.lines[1:]:
+            s = line.strip()
+            if line[0] not in " \t":
+                raise _Problem(f"line {no}: inside an event, indent the assignments.")
+            if re.match(r"(when|event|once|if|elif|else)\b", s):
+                raise _Problem(
+                    f"line {no}: an event cannot hold another event or an if block; write "
+                    "conditions on values as 'v1 if cond else v2'."
+                )
+            if re.match(r"d_t\s*\(", s):
+                raise _Problem(
+                    f"line {no}: an event sets values (X = …); equations d_t(X) = … are never "
+                    "inside one."
+                )
+            at = _assignment_sign(s)
+            if at is None or not s[:at].strip() or not s[at + 1 :].strip():
+                raise _Problem(f"line {no}: write each assignment as target = value.")
+            target, value = s[:at].strip(), s[at + 1 :].strip()
+            if re.fullmatch(_NAME, target) and self.m._kind.get(target) == "parameter":
+                h = self.m[target]
+            else:
+                try:
+                    h = self.handle(*self.end(target))
+                except _Problem:
+                    what = self.m._kind.get(target)
+                    raise _Problem(
+                        f"line {no}: '{target}' is "
+                        + ("not declared" if what is None else f"a {what}")
+                        + "; an event sets compartments, fields, slices of fields and scalar "
+                        "parameters."
+                    ) from None
+            if any(repr(k) == repr(h) for k in assign):
+                raise _Problem(f"line {no}: '{target}' is set twice in one event.")
+            assign[h] = self.lift(value)
+        self.m.when(self.lift(cond), assign, name=name, once=bool(once))
+        self.where_lines[("event", self.m._events[-1].name)] = st
 
     # ------------------------------------------------------------------ fluxes
     def weight_of(self, end) -> str | None:

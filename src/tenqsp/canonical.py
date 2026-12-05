@@ -236,6 +236,14 @@ def _canon(ir: ModelIR) -> dict:
         )
         for e in ir.extinctions
     }
+    out["events"] = {
+        e.name: (
+            c.expr(f"1 if ({e.condition}) else 0"),
+            tuple((t, _where(e.target_where(i)), c.expr(v)) for i, (t, v) in enumerate(e.assign)),
+            e.once,
+        )
+        for e in ir.events
+    }
     return out
 
 

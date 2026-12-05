@@ -31,7 +31,7 @@ import json
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-IR_VERSION = "0.12"
+IR_VERSION = "0.13"
 # older versions this reader still accepts, with what changed since:
 #   0.1 -> 0.2: ExtinctionSpec gained noise_floor (default False)
 #   0.2 -> 0.3: ExtinctionSpec gained where (slices of fields; default: whole members)
@@ -61,8 +61,10 @@ IR_VERSION = "0.12"
 #   0.11 -> 0.12: the geometry of a continuous axis (decided 2026-11-11): AxisSpec.geometry,
 #               "planar" (default), "cylindrical" or "spherical"; a radius whose cells are
 #               shells, with face areas and cell volumes from the geometry
+#   0.12 -> 0.13: events triggered by the state (decided 2026-12-05): EventSpec, ModelIR.events
+#               (default none)
 READABLE_VERSIONS = frozenset(
-    {"0.1", "0.2", "0.3", "0.4", "0.5", "0.6", "0.7", "0.8", "0.9", "0.10", "0.11", "0.12"}
+    {"0.1", "0.2", "0.3", "0.4", "0.5", "0.6", "0.7", "0.8", "0.9", "0.10", "0.11", "0.12", "0.13"}
 )
 
 Where = tuple[tuple[str, str], ...]  # a slice: (axis, label) pairs fixing categories
@@ -317,6 +319,25 @@ class ExtinctionSpec:
         return self.where[i] if self.where else ()
 
 
+@dataclass(frozen=True)
+class EventSpec:
+    """An event: when ``condition`` goes from false to true (at the exact crossing, or at the
+    instant a jump makes it true; never at the start), every assignment ``(target, formula)``
+    is applied, all right-hand sides read just before the event. A target is a compartment, a
+    field (a formula per cell), a slice of a field (``where``, one entry per assignment, or
+    empty for none) or a scalar parameter, which then holds each new value. ``once``: at most
+    once per run."""
+
+    name: str
+    condition: str
+    assign: tuple[tuple[str, str], ...]
+    where: tuple[tuple[tuple[str, str], ...], ...] = ()
+    once: bool = False
+
+    def target_where(self, i: int) -> tuple[tuple[str, str], ...]:
+        return self.where[i] if self.where else ()
+
+
 def _explicit_outflows(kwargs: dict[str, Any]) -> tuple[BoundarySpec, ...]:
     """Before IR 0.10 the upper end of a one_way axis along which a field flows was an
     outflow when nothing was said; since then it must be stated. Older files get it
@@ -349,6 +370,7 @@ _LISTS: dict[str, type] = {
     "observables": ObservableSpec,
     "extinctions": ExtinctionSpec,
     "transfers": TransferSpec,
+    "events": EventSpec,
 }
 
 
@@ -373,6 +395,7 @@ class ModelIR:
     observables: tuple[ObservableSpec, ...] = ()
     extinctions: tuple[ExtinctionSpec, ...] = ()
     transfers: tuple[TransferSpec, ...] = ()
+    events: tuple[EventSpec, ...] = ()
     ir_version: str = IR_VERSION
     meta: dict[str, Any] = field(default_factory=dict, compare=False, hash=False)
 

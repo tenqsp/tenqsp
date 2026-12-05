@@ -71,6 +71,8 @@ def unsupported(cm, derivatives) -> str | None:
         return 'numba is not installed (pip install "tenqsp[native]")'
     if derivatives == "reverse":
         return "reverse derivatives (the native backend carries forward sensitivities)"
+    if cm.events:
+        return "the model has events (when …: blocks)"
     if cm.extinction_groups or cm.switch_events:
         return "the model has events (an extinction threshold or a condition on its state)"
     if cm.floor_slots:

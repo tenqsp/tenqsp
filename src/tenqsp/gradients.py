@@ -1112,7 +1112,7 @@ def _sens_program(cm, model_doses: bool, outputs, p: int):
         x, data = primals
         # a second derivative differentiates the sensitivity run: forward only (a while
         # loop), and not at all through events or the sparse tier's linear solves
-        if cm.extinction_groups or cm.switch_events:
+        if cm.extinction_groups or cm.switch_events or cm.events:
             x = jax_order.refuse(x, jax_order.THROUGH_EVENTS)
         elif jb.tier(cm) == "sparse":
             x = jax_order.refuse(x, _SPARSE_SECOND)
@@ -1141,6 +1141,8 @@ def _outputs_of(cm, outputs):
     out_slots = [i for i in (cm.plan.switch_slot,) if i is not None] + list(cm.floor_slots)
     frame = cm.plan.frame
     states = set(cm.layout.names)
+    if cm.assigned_params:
+        _refuse_event_parameters(cm, outputs)
 
     def outputs_of(theta, ys, t_out):
         th_out = theta.at[jnp.asarray(out_slots, dtype=jnp.int64)].set(jnp.nan)
@@ -1160,6 +1162,33 @@ def _outputs_of(cm, outputs):
         return result
 
     return outputs_of
+
+
+def _refuse_event_parameters(cm, outputs):
+    """An observable that reads a parameter set by events: these outputs read theta at the
+    start of the run, so it would show the starting value. Refused (``solve`` has it)."""
+    import re
+
+    formulas = {d.name: d.expr for d in cm.ir.definitions}
+    formulas.update({o.name: o.expr for o in cm.ir.observables})
+    for name in outputs:
+        if name not in formulas or name in cm.layout.names:
+            continue
+        seen, todo = set(), [name]
+        while todo:
+            n = todo.pop()
+            if n in seen:
+                continue
+            seen.add(n)
+            if n in formulas:
+                todo.extend(re.findall(r"[A-Za-z_]\w*", formulas[n]))
+        hit = sorted(seen & cm.assigned_params)
+        if hit:
+            raise NotImplementedError(
+                f"Output '{name}' reads {', '.join(repr(h) for h in hit)}, set by events; "
+                "outputs of a simulator do not yet follow parameters that events change. "
+                "Use model.solve (sol[...]) for it, or an output that reads states only."
+            )
 
 
 @jax.custom_jvp
