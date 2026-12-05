@@ -129,3 +129,44 @@ def test_refusals():
     pytest.importorskip("numba")
     with pytest.raises(ValueError, match="given over time"):
         sim.function([sc], wrt=["V"], backend="native", derivatives="forward")
+
+
+DOSED = """
+model pk
+param k=0.1, D=100
+d_t(A) = -k*A
+observable kk = k
+dose A at t=0: D
+dose A at t=12: D
+"""
+
+
+@pytest.mark.parametrize("backend", ["scipy", "jax"])
+@pytest.mark.parametrize("kind", ["next", "previous"])
+def test_with_rows_before_a_dose(backend, kind):
+    """A series changing at a dose time, read before and after the dose there: the state
+    differs by the dose, the parameter shows that point's own value on both rows (a dose
+    does not change it)."""
+    k = tq.series([12, 18], [0.1, 0.3], kind)
+    times = [0, 0, 6, 12, 12, 15, 18, 24]
+    bef = [True, False, False, True, False, False, False, False]
+
+    def want(t, before):
+        doses = [td for td in (0.0, 12.0) if td < t or (td == t and not before)]
+        return sum(100 * np.exp(-quad(lambda u: float(k.at(u)), td, t, points=[12, 18])[0])
+                   for td in doses)  # fmt: skip
+
+    m = tq.Model.from_text(DOSED)
+    s = m.solve((0, 24), times=[0, 6, 12, 15, 18, 24], at_dose="both", params={"k": k},
+                backend=backend, **TIGHT)  # fmt: skip
+    np.testing.assert_array_equal(s.t, times)
+    np.testing.assert_allclose(s["A"], [want(t, b) for t, b in zip(times, bef, strict=True)],
+                               rtol=1e-8)  # fmt: skip
+    np.testing.assert_allclose(s["kk"], k.at(times), rtol=1e-12)
+    assert max(s.ledger.check().values()) < 1e-9
+    sim = m.simulator(outputs=["A", "kk"], at_dose="both", **TIGHT)
+    f = sim.function(tq.Scenario(times=[0, 6, 12, 15, 18, 24], params={"k": k}), wrt=["D"],
+                     derivatives="forward")  # fmt: skip
+    out = f(jnp.asarray(f.x0))
+    np.testing.assert_allclose(out["A"], s["A"], rtol=1e-8)
+    np.testing.assert_allclose(out["kk"], k.at(times), rtol=1e-12)

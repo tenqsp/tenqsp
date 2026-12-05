@@ -12,6 +12,16 @@ versioning; `0.x` releases may change the API.
   where the solver arrives at the dose), on the scipy, JAX and native backends, with
   derivatives; a grid time within about 1e-9 of a dose time counts as the dose time.
   [Doses and regimens](https://tenqsp.github.io/tenqsp/guide/doses/#before-or-after-a-dose-at_dose-and-tqbefore).
+- **Parameters given over time** (`tq.series(times, values, interpolate=)`): a covariate
+  measured during a run, such as a body weight on several days, given as a scenario's or a
+  call's value for an ordinary parameter; every formula that reads it follows it.
+  `"next"` (default, as NONMEM), `"previous"` (as Monolix) or `"linear"`. Exact (the
+  solver stops at each change), on the scipy and JAX backends, through simulator
+  functions with derivatives with respect to the other parameters, in batches and in
+  scenario JSON; returned over time, and the ledger balances. Refused for a parameter read
+  once per run, set by an event or given per cell; the native backend and stacked batches
+  refuse it for now.
+  [Simulation](https://tenqsp.github.io/tenqsp/guide/simulation/#parameters-over-time-tqseries).
 
 ## [0.9.5] — 2026-12-05
 Events triggered by the model's state: a dose, a switch or a jump when a level is reached,
