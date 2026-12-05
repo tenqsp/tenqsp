@@ -5,6 +5,25 @@ versioning; `0.x` releases may change the API.
 
 ## [Unreleased]
 
+### Added
+- **Events triggered by the model's state** (`when …:` blocks; `m.when` in Python). At the
+  moment a condition becomes true, states (compartments, fields, slices of fields) and
+  parameters are set to new values, and the change stays: a treatment when the load passes
+  a threshold, a cell that halves when it divides, a counter. `event name` names one,
+  `once` fires it at most once per run. Events fire at the exact crossing or when a dose or
+  another event makes the condition true, never at the start; at one moment they act in
+  written order, and a chain of events is followed (more than 100 rounds is an error).
+  `sol.events` lists the firings, parameters set by events are returned over time, and the
+  ledger books each jump. Scipy and JAX backends, with the same results; derivatives exact
+  to first order, forward and reverse. The native backend and stacked batches refuse a
+  model with events. [Events](https://tenqsp.github.io/tenqsp/guide/events/), ADR 0012.
+  Model files are now version 0.13; older files load unchanged.
+
+### Changed
+- An output requested at an event's time (an extinction, a switch) shows the state just
+  after the event, as at a dose, also when the solver places the event a rounding error
+  later than the output time; the ledger books the change there too.
+
 ## [0.9.4] — 2026-12-04
 Models with a condition on time now run on the native backend, so tenqsp-fit's fits with
 variability between occasions run natively too (an example with 40 subjects: FOCE-I 68 s

@@ -1,6 +1,6 @@
 # State-triggered events. Design note
 
-Status: **draft**, for the project lead. Notation agreed 2026-12-05 (`when …:`, optional
+Status: **built** (steps E1–E5, branch `feat/state-events`; decisions in ADR 0012). Notation agreed 2026-12-05 (`when …:`, optional
 `event name … when …:`, `once`). Origin: 11 published BioModels refused for events (tenqsp-lab
 sweep, 2026-12-04): BIOMD0000000087, 122, 187, 196, 241, 342, 541, 612, 632, 659, 822.
 
