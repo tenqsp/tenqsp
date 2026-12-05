@@ -5,6 +5,12 @@ versioning; `0.x` releases may change the API.
 
 ## [Unreleased]
 
+## [0.9.5] — 2026-12-05
+Events triggered by the model's state: a dose, a switch or a jump when a level is reached,
+that stays (Tutorial 13). Also fixes derivatives that failed just after a bolus into an
+empty compartment. Results of models that ran before do not change, except an output
+requested exactly at an extinction or a switch (see Changed).
+
 ### Added
 - **Events triggered by the model's state** (`when …:` blocks; `m.when` in Python). At the
   moment a condition becomes true, states (compartments, fields, slices of fields) and

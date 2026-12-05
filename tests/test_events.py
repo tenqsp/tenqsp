@@ -375,10 +375,46 @@ def test_events_due_at_one_moment_all_fire():
 
 
 # --------------------------------------------------------------------------- JAX (step E3)
+BOUNCE = """
+model bounce
+param r=1, n=0
+d_t(x) = r
+x(0) = 0.5
+event up when x > 1:
+    r = -1
+    n = n + 1
+event down when x < 0:
+    r = 1
+"""
+
+
+@pytest.mark.parametrize("backend", ["scipy", "jax"])
+def test_a_condition_that_touches_and_turns_back_fires_again(backend):
+    """Each event turns x straight back from the level it crossed, so x bounces between 0
+    and 1: from 0.5, up at t = 0.5, 2.5, 4.5, ..., down at 1.5, 3.5, ... A side held after a
+    crossing must be released when the value goes back past the level, or the next crossing
+    is missed."""
+    m = tq.Model.from_text(BOUNCE)
+    s = m.solve((0, 10), times=[10], backend=backend, **TIGHT)
+    assert [nm for _, nm in s.events] == ["up", "down"] * 5
+    np.testing.assert_allclose([t for t, _ in s.events], np.arange(0.5, 10, 1.0), rtol=1e-9)
+    assert s["n"][-1] == 5
+
+
+@pytest.mark.parametrize("backend", ["scipy", "jax"])
+def test_a_run_that_starts_on_a_boundary(backend):
+    """x(0) = 0 on the boundary of 'x < 0': x moves up away from it, so 'down' waits for x
+    to come back (t = 2) and 'up' fires at t = 1 and 3."""
+    m = tq.Model.from_text(BOUNCE.replace("x(0) = 0.5\n", ""))
+    s = m.solve((0, 4), times=[4], backend=backend, **TIGHT)
+    assert s.events == [(pytest.approx(1.0), "up"), (pytest.approx(2.0), "down"),
+                        (pytest.approx(3.0), "up")]  # fmt: skip
+
+
 SAME_ON_BOTH = [
     (DIVISION, (0, 10)), (TIMER, (0, 10)), (ORDER, (0, 10)), (DOSE_TRIGGER, (0, 10)),
     (FIELD_SLICE, (0, 3)), (TIME_SWITCH, (0, 10)), (WITH_EXTINCTION, (0, 10)),
-    (ON_DEMAND, (0, 72)), (REDOSE, (0, 100)),
+    (ON_DEMAND, (0, 72)), (REDOSE, (0, 100)), (BOUNCE, (0, 10)),
 ]  # fmt: skip
 
 

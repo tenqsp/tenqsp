@@ -54,8 +54,12 @@ Option 3, with these rules (the design note has the full list).
 5. **Conditions.** One true/false value for the whole model; `==` and `!=` refused with a
    rewrite; a condition that differs cell by cell refused. Each comparison is watched as a
    root function `lhs - rhs`, as conditionals are (ADR 0005 decision 25); after a crossing
-   its side is held until its value agrees or a jump moves it, so a value standing on the
-   boundary does not fire twice. A comparison on `t` is watched too (not precomputed), since
+   its side is held until its value agrees, a jump moves it, or the value goes back past 0
+   by more than round-off (64 eps of |lhs| + |rhs|, or of what it moves over 64 eps of the
+   time, if more: it touched the boundary and turned), so
+   a value standing on the boundary does not fire twice, and one that turns back is watched
+   for the next crossing (revised before release: without the last clause, a dose that
+   turned the value straight back hid every later crossing). A comparison on `t` is watched too (not precomputed), since
    an event may move it.
 6. **Both backends.** scipy and JAX; same events, states and parameters (tests compare
    them on every event model). The JAX program carries theta, the conditions' last values,

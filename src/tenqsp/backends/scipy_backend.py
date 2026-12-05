@@ -60,6 +60,9 @@ FIRST_STEP_FLOOR = 1e-8  # relative to the segment length; see the module docstr
 _ORDER = {"BDF": 1, "Radau": 3}  # the orders scipy's own starting-step rule uses
 _TINY = float(np.finfo(np.float64).tiny)  # smallest normal number: event offsets
 EPS = float(np.finfo(np.float64).eps)
+# a comparison held on the side it crossed to is released when its value goes back past 0
+# by more than this many units of round-off of |lhs| + |rhs| (it touched and turned back)
+RELEASE = 64 * EPS
 
 
 class SolverError(RuntimeError):
@@ -378,6 +381,7 @@ def solve(
     th_start = th.copy()
     sides = np.zeros(len(cm.event_atoms))
     pins: dict[int, int] = {}  # side of a comparison that has just crossed (its value is ~0)
+    pin_tol: dict[int, float] = {}  # how far past 0 the other way releases it (round-off)
     was_true = [False] * len(events_)
     may_fire = [True] * len(events_)
     fired: list[tuple[float, str]] = []
@@ -388,7 +392,9 @@ def solve(
         v = cm.event_values(t, y[:n], th)
         sd = np.sign(v)
         for k in list(pins):
-            if sd[k] == pins[k]:  # the value has left the boundary on its own side
+            # released when the value has left the boundary on its own side, or has gone
+            # back past it by more than round-off (it touched the boundary and turned)
+            if sd[k] == pins[k] or abs(v[k]) > pin_tol[k]:
                 del pins[k]
             else:
                 sd[k] = pins[k]
@@ -524,7 +530,13 @@ def solve(
             watch = (
                 _group_events(cm, group_w, armed, n)
                 + _switch_events(cm, direction, th, n)
-                + _crossings(lambda t, y: cm.event_values(t, y[:n], th), -sides[atoms], n, atoms)
+                + _crossings(
+                    lambda t, y: cm.event_values(t, y[:n], th),
+                    -sides[atoms],
+                    n,
+                    atoms,
+                    [pin_tol[k] if k in pins else _TINY for k in atoms],
+                )  # fmt: skip
             )
             res = _attempt(
                 fun, jacobian, a, b, y, t_eval, method, rtol, atol, max_step, stats, watch,
@@ -598,7 +610,18 @@ def solve(
             if k_ev >= 0:  # an event's comparison crossed: it now stands on the other side
                 k_atom = atoms[k_ev]
                 v_at = cm.event_values(te, y[:n], th)[k_atom]
-                pins[k_atom] = int(-sides[k_atom]) if sides[k_atom] != 0 else int(np.sign(v_at))
+                h = 1e-7 * max(1.0, abs(te))
+                rate = (cm.event_values(te + h, y[:n] + h * fun(te, y)[:n], th)[k_atom] - v_at) / h
+                # held on the side it crossed to; leaving 0 (it started there): the side it
+                # is on, or (exactly 0 still) the side it is moving to
+                side = -sides[k_atom] if sides[k_atom] != 0 else np.sign(v_at) or np.sign(rate)
+                pins[k_atom] = int(side)
+                # how far back past 0 releases it: round-off of the comparison's two sides, or
+                # what it moves over 64 units of round-off of the time, if more
+                scale = float(cm.event_scales(te, y[:n], th)[k_atom])
+                pin_tol[k_atom] = max(
+                    RELEASE * scale, RELEASE * max(1.0, abs(te)) * abs(rate), _TINY
+                )
             if events_ and settle_events(te, y):
                 settle_groups(te, y)  # an event may have moved a group across its threshold
             before = direction.copy()
@@ -744,9 +767,11 @@ def theta_rows(path, T) -> np.ndarray:
     return stack[np.clip(which, 0, len(path) - 1)]
 
 
-def _crossings(values, direction, n: int, which) -> list:
+def _crossings(values, direction, n: int, which, offsets) -> list:
     """One terminal event per comparison of an event's condition (``which``: indices into
-    the values), watched as state-dependent switches are (``_switch_events``)."""
+    the values), watched as state-dependent switches are (``_switch_events``); ``offsets``:
+    how far past 0 each counts (the smallest normal number, or for a held side its release
+    distance)."""
     if not len(which):
         return []
     last: dict = {}
@@ -758,7 +783,7 @@ def _crossings(values, direction, n: int, which) -> list:
         return last["v"]
 
     out = []
-    for k, d in zip(which, direction, strict=True):
+    for k, d, off in zip(which, direction, offsets, strict=True):
         if d == 0:
 
             def crossing(t, y, k=k):
@@ -767,8 +792,8 @@ def _crossings(values, direction, n: int, which) -> list:
             crossing.direction = 1.0
         else:
 
-            def crossing(t, y, k=k, d=d):
-                return float(cached(t, y)[k]) - d * _TINY
+            def crossing(t, y, k=k, d=d, off=off):
+                return float(cached(t, y)[k]) - d * off
 
             crossing.direction = float(d)
         crossing.terminal = True
