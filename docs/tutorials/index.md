@@ -19,6 +19,7 @@ figure. They are ordered from the familiar (transit compartments) to the less fa
 | 10 | [Biofilm penetration](10_biofilm_penetration.ipynb) | diffusion into depth, exchange with the liquid |
 | 11 | [Phage plaque fronts](11_phage_plaque_fronts.ipynb) | a plaque's front speed; infection age × space, the latent period slows the front |
 | 12 | [Drug tolerance continuum](12_drug_tolerance_continuum.ipynb) | tolerance as a continuum; selection and drug-driven drift |
+| 13 | [Events](13_events.ipynb) | dosing at a trough, a switch that stays on, cell division; derivatives through events |
 
 Each tutorial is a plain Python file in the repository (`docs/tutorials/`), run by the test
 suite, so it cannot go out of date. To open one as a notebook:

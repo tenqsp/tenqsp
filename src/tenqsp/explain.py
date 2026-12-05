@@ -351,6 +351,10 @@ def explain(ir: ModelIR) -> str:
         out.append("")
         out.append("Extinction groups")
         out += _extinctions(ir)
+    if ir.events:
+        out.append("")
+        out.append("Events (each acts at the moment its condition becomes true; the change stays)")
+        out += _events(ir)
     out.append("")
     out.append("Numerical safeguards (the complete list)")
     out += _safeguards(ir, report)
@@ -1129,6 +1133,30 @@ def _extinctions(ir: ModelIR) -> list[str]:
                 "its equations."
             )
         out += _wrap(text, "  ")
+    return out
+
+
+def _events(ir: ModelIR) -> list[str]:
+    params = {p.name for p in ir.params}
+    out = []
+    for e in ir.events:
+        sets = "; ".join(
+            f"{_label(t, e.target_where(i))} = {v}" for i, (t, v) in enumerate(e.assign)
+        )
+        held = [t for t, _ in e.assign if t in params]
+        text = (
+            f"{e.name}: when {e.condition}, {'once only, ' if e.once else ''}set {sets} "
+            "(every value computed just before the event)."
+        )
+        if held:
+            text += f" {', '.join(held)} then keep{'s' if len(held) == 1 else ''} that value."
+        out += _wrap(text, "  ")
+    out += _wrap(
+        "An event fires each time its condition goes from false to true (never at the start), "
+        "at the exact crossing or at the moment a dose or another event makes it true; events "
+        "at the same moment act in the order written.",
+        "  ",
+    )
     return out
 
 

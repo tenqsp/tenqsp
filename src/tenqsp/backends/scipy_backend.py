@@ -41,22 +41,25 @@ import time
 import warnings
 from collections.abc import Mapping, Sequence
 
+import jax.numpy as jnp
 import numpy as np
 import scipy.sparse as sps
 from scipy.integrate import solve_ivp
 
 from tenqsp._sparse_lu import ordering
 from tenqsp._threads import limited
-from tenqsp.compile import CompiledModel
+from tenqsp.compile import CompiledModel, _time
 from tenqsp.ledger import build_ledger
 from tenqsp.lower import CompileError
 from tenqsp.results import Solution
 
 METHODS = ("BDF", "Radau")
 MAX_EVENTS = 10_000  # switch and extinction-group events per solve
+MAX_ROUNDS = 100  # rounds of events triggering each other at one instant
 FIRST_STEP_FLOOR = 1e-8  # relative to the segment length; see the module docstring
 _ORDER = {"BDF": 1, "Radau": 3}  # the orders scipy's own starting-step rule uses
 _TINY = float(np.finfo(np.float64).tiny)  # smallest normal number: event offsets
+EPS = float(np.finfo(np.float64).eps)
 
 
 class SolverError(RuntimeError):
@@ -369,6 +372,87 @@ def solve(
             set_armed(i, armed[i] or bool(tot >= groups[i].threshold))
 
     arm(y)
+    # events (docs/design/state_events.md): the side of 0 each comparison stands on, whether
+    # each condition held, whether a once-only event may still fire
+    events_ = cm.events
+    th_start = th.copy()
+    sides = np.zeros(len(cm.event_atoms))
+    pins: dict[int, int] = {}  # side of a comparison that has just crossed (its value is ~0)
+    was_true = [False] * len(events_)
+    may_fire = [True] * len(events_)
+    fired: list[tuple[float, str]] = []
+    jumps: list[tuple[float, str, float, str]] = []  # (time, state, amount added, label)
+    path: list[tuple[float, np.ndarray]] = [(t0, th.copy())]  # theta from each time on
+
+    def event_sides(t, y):
+        v = cm.event_values(t, y[:n], th)
+        sd = np.sign(v)
+        for k in list(pins):
+            if sd[k] == pins[k]:  # the value has left the boundary on its own side
+                del pins[k]
+            else:
+                sd[k] = pins[k]
+        return sd, v
+
+    def watched_atoms():  # the comparisons of events that may still fire
+        return sorted({k for e, ok in zip(events_, may_fire, strict=True) if ok for k in e.atoms})
+
+    def settle_events(t, y) -> bool:
+        """Fire every event whose condition went from false to true: all those found at the
+        start of a round fire, in written order, each seeing the ones before (one that an
+        earlier one makes false again still fires, as SBML's persistent triggers); then
+        again while one fires (a cascade)."""
+        any_fired = False
+        for _ in range(MAX_ROUNDS):
+            sd, v = event_sides(t, y)
+            truth = cm.event_truth(sd)
+            due = [truth[k] and not was_true[k] and may_fire[k] for k in range(len(events_))]
+            for k in range(len(events_)):
+                was_true[k] = truth[k]
+            fired_now = False
+            for k, e in enumerate(events_):
+                if not due[k]:
+                    continue
+                before = y[:n].copy()
+                y_new, th_new = cm.event_jump(k, t, before, th)
+                y[:n] = y_new
+                th[:] = th_new
+                for kind, target, _, _ in e.assign:
+                    if kind == "state":
+                        sl = cm.layout.slices[target]
+                        added = float((y_new[sl] - before[sl]) @ measure[sl])
+                        jumps.append((t, target, added, f"event {e.name}"))
+                fired.append((t, e.name))
+                stats["events"] += 1
+                if e.once:
+                    may_fire[k] = False
+                fired_now = any_fired = True
+                v_new = cm.event_values(t, y[:n], th)
+                for j in [j for j in pins if v_new[j] != v[j]]:  # moved by the jump
+                    del pins[j]
+                v = v_new
+            if fired_now:  # a condition the round made false has fallen; one it made true
+                # (was false) fires in the next round
+                sd, v = event_sides(t, y)
+                truth = cm.event_truth(sd)
+                for j, holds in enumerate(truth):
+                    was_true[j] = was_true[j] and holds
+            if not fired_now:
+                if any_fired and cm.assigned_params:
+                    path.append((t, th.copy()))
+                return any_fired
+        raise SolverError(
+            f"Events trigger each other endlessly at t = {t:g} (more than {MAX_ROUNDS} rounds): "
+            f"{', '.join(dict.fromkeys(nm for tt, nm in fired[-10:] if tt == t))}."
+        )
+
+    def aim_events(t, y):
+        sd, _ = event_sides(t, y)
+        sides[:] = sd
+
+    if events_:
+        aim_events(t0, y)
+        was_true[:] = cm.event_truth(sides)  # never at the start (after its doses)
     n_sw = len(cm.switch_events)
     # next crossing to watch for, per state-dependent switch: +1 up, -1 down, 0 (the value
     # is exactly on the boundary) leaving the boundary either way
@@ -390,7 +474,7 @@ def solve(
     out_t, out_y, messages = [], [], []
     removed: list[tuple[float, str, float]] = []  # (time, member, -amount) at extinctions
     extinctions: list[tuple[float, str]] = []
-    stats = {"nfev": 0, "njev": 0, "nlu": 0, "segments": 0, "extinctions": 0}
+    stats = {"nfev": 0, "njev": 0, "nlu": 0, "segments": 0, "extinctions": 0, "events": 0}
 
     def extinct(i, te, y):  # the whole group goes to zero (in place), booked in the ledger
         g = groups[i]
@@ -404,6 +488,18 @@ def solve(
         set_armed(i, False)
         extinctions.append((te, g.name))
         stats["extinctions"] += 1
+
+    def settle_groups(te, y, skip=None):
+        """Every group at this instant: an armed one at or below its threshold is zeroed, a
+        disarmed one at or above it armed (``skip``: settled already)."""
+        totals = cm.group_totals(y, th) if groups else ()
+        for j, tot in enumerate(totals):
+            if j == skip:  # settled (its total is at the threshold up to round-off)
+                continue
+            if armed[j] and tot <= groups[j].threshold:
+                extinct(j, te, y)
+            elif not armed[j] and tot >= groups[j].threshold:
+                set_armed(j, True)
 
     n_events = 0
     switched = None  # (time, condition) of the last state-dependent switch
@@ -419,10 +515,17 @@ def solve(
                 if ts <= mid < te:
                     u[index] += rise
         aim(a, y)
-        while True:  # integrate [a, b], stopping at each group or switch event
+        if events_:
+            aim_events(a, y)
+        while True:  # integrate [a, b], stopping at each group, switch or event crossing
             wanted = t_out[(t_out >= a) & (t_out < b)]
             t_eval = np.concatenate([wanted, [b]])
-            watch = _group_events(cm, group_w, armed, n) + _switch_events(cm, direction, th, n)
+            atoms = watched_atoms() if events_ else []
+            watch = (
+                _group_events(cm, group_w, armed, n)
+                + _switch_events(cm, direction, th, n)
+                + _crossings(lambda t, y: cm.event_values(t, y[:n], th), -sides[atoms], n, atoms)
+            )
             res = _attempt(
                 fun, jacobian, a, b, y, t_eval, method, rtol, atol, max_step, stats, watch,
                 max_steps, (rtol_given, atol_states), order,
@@ -470,7 +573,7 @@ def solve(
             # scipy returns lists, not arrays, when no output time came before the event
             t_seg = np.asarray(res.t, dtype=np.float64)
             y_seg = np.asarray(res.y, dtype=np.float64).reshape(len(y), t_seg.size)
-            keep = t_seg < te
+            keep = t_seg < te - 4 * EPS * abs(te)  # at the event time: after it
             out_t.append(t_seg[keep])
             out_y.append(y_seg[:, keep].T)
             y = res.y_events[i][0].copy()
@@ -490,25 +593,29 @@ def solve(
                     extinct(i, te, y)  # fell below its threshold
                 else:
                     set_armed(i, True)  # reached its threshold: armed from now on
-            totals = cm.group_totals(y, th) if groups else ()
-            for j, tot in enumerate(totals):
-                if j == i:  # settled above (its total is at the threshold up to round-off)
-                    continue
-                if armed[j] and tot <= groups[j].threshold:
-                    extinct(j, te, y)
-                elif not armed[j] and tot >= groups[j].threshold:
-                    set_armed(j, True)
+            settle_groups(te, y, i)
+            k_ev = i - len(groups) - n_sw
+            if k_ev >= 0:  # an event's comparison crossed: it now stands on the other side
+                k_atom = atoms[k_ev]
+                v_at = cm.event_values(te, y[:n], th)[k_atom]
+                pins[k_atom] = int(-sides[k_atom]) if sides[k_atom] != 0 else int(np.sign(v_at))
+            if events_ and settle_events(te, y):
+                settle_groups(te, y)  # an event may have moved a group across its threshold
             before = direction.copy()
             aim(te, y)  # every switch from where it now stands (zeroing may move them)
-            if i >= len(groups):  # the condition that switched: watch for the way back
+            if len(groups) <= i < len(groups) + n_sw:  # a switch: watch for the way back
                 k = i - len(groups)
                 switched = (te, cm.switch_events[k])
                 if before[k] != 0:  # its value at the root is zero up to round-off
                     direction[k] = -before[k]
+            if events_:
+                aim_events(te, y)
             if a >= b:
                 break
         y = apply(b, y)
         arm(y)
+        if events_ and settle_events(b, y):  # a dose made a condition true
+            settle_groups(b, y)
     if slot is not None:
         th[slot] = np.nan  # outputs: conditions on time use each output time itself
     th[cm.floor_slots] = np.nan  # outputs: floors decided by the totals
@@ -521,12 +628,18 @@ def solve(
     if T.size == t_out.size and t_rows.size != t_out.size:
         T, Z = T[t_rows], Z[t_rows]
     Y = Z[:, :n]
+    for _, p in path:  # parameters set by events: outputs read the values in force then
+        if slot is not None:
+            p[slot] = np.nan
+        p[cm.floor_slots] = np.nan
     book = (
-        build_ledger(cm, T, Y, Z[:, n:], th, y_initial, given, t0, removed, infused)
+        build_ledger(cm, T, Y, Z[:, n:], th, y_initial, given, t0, removed, infused, jumps, path)
         if ledger
         else None
     )
-    sol = _solution(cm, T, Y, th, method, stats, messages, book, extinctions)
+    th_run = th.copy()
+    th_run[: cm.params.size] = th_start[: cm.params.size]  # the run's own values
+    sol = _solution(cm, T, Y, th_run, method, stats, messages, book, extinctions, fired, path)
     sol.doses = doses
     sol.infusions = [(float(a), float(b), tg, float(r * f)) for a, b, tg, r, f in infused]
     user_atol = float(atol_states) if atol_states.ndim == 0 else atol_states.copy()
@@ -614,6 +727,48 @@ def _switch_events(cm: CompiledModel, direction: np.ndarray, th, n: int) -> list
 
             def crossing(t, y, k=k, d=d):
                 return float(values(t, y)[k]) - d * _TINY
+
+            crossing.direction = float(d)
+        crossing.terminal = True
+        out.append(crossing)
+    return out
+
+
+def theta_rows(path, T) -> np.ndarray:
+    """Theta at each output time, from ``path`` (``(from time, theta)``, in order); at an
+    event time the values just after it, as the state."""
+    starts = np.array([t for t, _ in path])
+    starts = starts - 4 * EPS * np.abs(starts)  # an output at the event time: after it
+    which = np.searchsorted(starts, np.asarray(T), side="right") - 1
+    stack = np.stack([p for _, p in path])
+    return stack[np.clip(which, 0, len(path) - 1)]
+
+
+def _crossings(values, direction, n: int, which) -> list:
+    """One terminal event per comparison of an event's condition (``which``: indices into
+    the values), watched as state-dependent switches are (``_switch_events``)."""
+    if not len(which):
+        return []
+    last: dict = {}
+
+    def cached(t, y):
+        key = (t, y[:n].tobytes())
+        if last.get("key") != key:
+            last["key"], last["v"] = key, values(t, y)
+        return last["v"]
+
+    out = []
+    for k, d in zip(which, direction, strict=True):
+        if d == 0:
+
+            def crossing(t, y, k=k):
+                return abs(float(cached(t, y)[k])) - _TINY
+
+            crossing.direction = 1.0
+        else:
+
+            def crossing(t, y, k=k, d=d):
+                return float(cached(t, y)[k]) - d * _TINY
 
             crossing.direction = float(d)
         crossing.terminal = True
@@ -764,15 +919,36 @@ def _segment(
 
 
 def _solution(
-    cm: CompiledModel, T, Y, th, method, stats, messages, book=None, extinctions=()
+    cm: CompiledModel,
+    T,
+    Y,
+    th,
+    method,
+    stats,
+    messages,
+    book=None,
+    extinctions=(),
+    fired=(),
+    path=None,
 ) -> Solution:
     states = {}
     for name in cm.layout.names:
         sl, shape = cm.layout.slices[name], cm.layout.shapes[name]
         states[name] = Y[:, sl].reshape((T.size, *shape))
     observables, obs_axes = {}, {}
+    parameters = {}
+    if path is not None and len(path) > 1:  # parameters set by events, at each output time
+        rows = theta_rows(path, T)
+        for name in sorted(cm.assigned_params):
+            parameters[name] = rows[:, cm.params.index[name].start].copy()
     if cm.observable_exprs:
-        per_time = cm._over_times(cm._obs, T, Y, th)
+        if parameters:
+            per_time = [
+                cm._obs(_time(t), jnp.asarray(y), jnp.asarray(r), cm.geom)
+                for t, y, r in zip(T, Y, rows, strict=True)
+            ]
+        else:
+            per_time = cm._over_times(cm._obs, T, Y, th)
         frame = cm.plan.frame
         for name in per_time[0]:
             v = np.stack([np.asarray(o[name]) for o in per_time])
@@ -792,6 +968,8 @@ def _solution(
         messages=messages,
         ledger=book,
         extinctions=list(extinctions),
+        events=list(fired),
+        parameters=parameters,
         coords=_coords(cm.ir),
         units={
             **{f.name: f.units for f in cm.ir.fields},

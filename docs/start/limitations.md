@@ -17,11 +17,6 @@ Problems found in released versions, and their fixes, are a different list:
   creatinine clearance, a concomitant drug) can be written as a formula of `t` with a
   conditional (`x1 if t < 24 else x2`), but there are no per-subject tables of values over
   time.
-- **No events triggered by a state** (planned). A rate may depend on a state through a
-  condition (`k if C > MIC else 0`), and an [extinction group](../reference/notation.md#extinction)
-  sets a population to 0 below a threshold, but a jump in a state, or a change that lasts,
-  when a state crosses a value ("when glucose falls below 3, add 10 to insulin") cannot be
-  written. Doses and conditions on `t` cover events at known times.
 - **No circular definitions.** Named formulas that depend on each other (`a = b + 1`,
   `b = 2*a`) are refused: they are algebraic equations to be solved at every step (a DAE),
   and TenQSP solves ODEs. Solve the equations by hand where you can, and write the solution.

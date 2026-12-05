@@ -23,10 +23,11 @@ DOCS = Path(__file__).resolve().parents[1] / "docs" / "reference"
 STATEMENT_WORDS = [
     "model", "axis", "param", "compartment", "observable", "dose", "flux", "field",
     "transitions", "extinction", "lag", "bioavailability", "inflow", "outflow", "dirichlet",
-    "robin", "zero_flux",
+    "robin", "zero_flux", "event",
 ]  # fmt: skip
 OTHER_FORMS = [
-    "d_t", "at", "if", "elif", "else", "otherwise", "using sharp", "every", "noise_floor",
+    "d_t", "at", "when", "once", "if", "elif", "else", "otherwise", "using sharp", "every",
+    "noise_floor",
     "categorical", "kind", "spacing", "ratio", "faces", "units", "weights", "volume",
     "one_way", "bidirectional", "spatial", "lower", "upper", "outflow",
 ]  # fmt: skip

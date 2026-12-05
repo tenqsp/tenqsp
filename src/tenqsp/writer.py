@@ -355,6 +355,14 @@ def to_text(ir: ModelIR) -> str:
         members = ", ".join(f"{m}{_where(e.member_where(i))}" for i, m in enumerate(e.group))
         floor = " with noise_floor" if e.noise_floor else ""
         out.append(f"extinction {e.name}: {members} below {_num(e.threshold)}{floor}")
+    for i, e in enumerate(ir.events):
+        # an event named by its position (event3, the third) is written without its name
+        named = "" if e.name == f"event{i + 1}" else f"event {e.name} "
+        once = "once " if e.once else ""
+        out.append("")
+        out.append(f"{named}{once}when {e.condition}:")
+        for k, (target, value) in enumerate(e.assign):
+            out.append(f"    {target}{_where(e.target_where(k))} = {value}")
     return _entries("\n".join(out).rstrip() + "\n", ir)
 
 

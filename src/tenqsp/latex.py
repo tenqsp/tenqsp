@@ -356,6 +356,9 @@ def to_latex(ir: ModelIR) -> str:
             "dose",
             "observable",
             "extinction",
+            "when",
+            "event",
+            "once",
         ):
             continue
         if s.startswith("d_t("):
@@ -389,6 +392,14 @@ def to_latex(ir: ModelIR) -> str:
                 continue
             defs.append(rf"{name(lhs)} &= {P(parse(rhs))}")
 
+    events = []
+    for e in ir.events:
+        sets = r",\; ".join(
+            rf"{P(_lhs(t + _where_text(e.target_where(i))))} \leftarrow {P(parse(v))}"
+            for i, (t, v) in enumerate(e.assign)
+        )
+        once = r"\text{ (once)}" if e.once else ""
+        events.append(rf"\text{{when }} {P(parse(e.condition))}{once} &: {sets}")
     trans = _transitions(P, ir)
     rows = list(eqs)
     for title, block in (
@@ -396,11 +407,16 @@ def to_latex(ir: ModelIR) -> str:
         ("transitions, written out", trans),
         ("boundaries (other ends: nothing crosses)", bounds),
         ("starting values (anything not given starts at 0)", starts),
+        ("events (each acts when its condition becomes true; the change stays)", events),
     ):
         if block:
             rows.append(rf"\intertext{{{title}}}" + block[0])
             rows += block[1:]
     return "\\begin{align*}\n" + " \\\\\n".join(rows) + "\n\\end{align*}\n"
+
+
+def _where_text(where) -> str:
+    return f"[{', '.join(f'{a}={lab}' for a, lab in where)}]" if where else ""
 
 
 def _prep_lhs(text: str) -> str:
