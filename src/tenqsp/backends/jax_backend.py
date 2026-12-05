@@ -449,6 +449,11 @@ def _program(
     with Z the zeroing of the groups that die there. These are the derivatives of the exact
     solution, computed to the solver's tolerance (the replay's are those of the computed
     solution, to round-off)."""
+    if cm.events:  # TODO(events E3): events in the JAX solve
+        raise NotImplementedError(
+            "Events run on the scipy backend for now (backend='scipy'); the JAX backend has "
+            "them in a later step."
+        )
     if record and ledger:
         raise ValueError("A recorded run has no ledger.")
     if steer and ledger:
@@ -1002,6 +1007,8 @@ def stacked_linear(units: int, n: int):
 
 def stacked_unsupported(cm: CompiledModel) -> str | None:
     """Why this model's batches cannot be stacked (None: they can)."""
+    if cm.events:
+        return "the model has events (when …: blocks)"
     if cm.extinction_groups or cm.switch_events:
         return "the model has events (an extinction threshold or a condition on its state)"
     if cm.plan.switch_slot is not None:

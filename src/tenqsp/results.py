@@ -27,6 +27,9 @@ class Solution:
     - ``ledger``: the conservation ledger (``Ledger``), unless the solve
       was run with ``ledger=False``;
     - ``extinctions``: ``(time, group)`` for each extinction group set to zero;
+    - ``events``: ``(time, name)`` for each event that fired, in order;
+    - ``sol["doses"]`` for a parameter that events set: its value at each output time (a
+      step function; at an event time the value just after it), also in ``parameters``;
     - ``doses``: ``(time, target, amount, rise)`` for each bolus given in the run (the model's
       doses or the regimen that replaced them); ``rise`` is how much the dose raised the
       target state's value (the amount divided by the cell width, weight or volume);
@@ -51,6 +54,8 @@ class Solution:
     messages: list[str] = dataclasses.field(default_factory=list)
     ledger: Ledger | None = None
     extinctions: list[tuple[float, str]] = dataclasses.field(default_factory=list)
+    events: list[tuple[float, str]] = dataclasses.field(default_factory=list)
+    parameters: dict[str, np.ndarray] = dataclasses.field(default_factory=dict)
     doses: list[tuple[float, str, float, float]] = dataclasses.field(default_factory=list)
     infusions: list[tuple[float, float, str, float]] = dataclasses.field(default_factory=list)
     coords: dict[str, dict] = dataclasses.field(default_factory=dict)
@@ -63,11 +68,13 @@ class Solution:
             return self.states[name]
         if name in self.observables:
             return self.observables[name]
-        known = sorted([*self.states, *self.observables])
+        if name in self.parameters:
+            return self.parameters[name]
+        known = sorted([*self.states, *self.observables, *self.parameters])
         raise KeyError(f"No field, compartment or observable named '{name}'; there are {known}.")
 
     def __contains__(self, name: str) -> bool:
-        return name in self.states or name in self.observables
+        return name in self.states or name in self.observables or name in self.parameters
 
     def at(self, name: str, t: float) -> np.ndarray:
         """Value at an output time (must be one of ``sol.t``)."""
@@ -118,6 +125,8 @@ class Solution:
             data[name] = (dims, np.asarray(v), {"units": self.units.get(name, "")})
         for name, v in self.observables.items():
             data[name] = (("t", *self.observable_axes.get(name, ())), np.asarray(v), {})
+        for name, v in self.parameters.items():
+            data[name] = (("t",), np.asarray(v), {"set by": "events"})
         attrs = {"model": self.model, "method": self.method}
         return xr.Dataset(data, coords=coords, attrs=attrs)
 

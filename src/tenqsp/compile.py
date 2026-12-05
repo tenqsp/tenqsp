@@ -107,10 +107,6 @@ def build(ir: ModelIR) -> CompiledModel:
     cells, number of doses; ``ModelIR.structure_hash``) share one build whatever their
     parameter values and dose times, so a value change never recompiles, even
     across model objects (e.g. ``tq.load`` of one file with different ``params=``)."""
-    if ir.events:  # TODO(events E2): solved by the scipy and JAX backends
-        raise NotImplementedError(
-            "This TenQSP reads events but does not solve them yet (in development)."
-        )
     key = ir.structure_hash()
     base = _BUILDS.get(key)
     if base is None:
@@ -307,6 +303,43 @@ def implicit_shift(g, root):
     return shift - jax.lax.stop_gradient(shift)
 
 
+@dataclasses.dataclass(frozen=True)
+class CompiledEvent:
+    """A compiled event (docs/design/state_events.md). ``condition`` is a Boolean of the
+    comparisons ``cm.event_atoms`` (definitions expanded); ``assign`` holds, per target,
+    ``("state", name, where, expr)`` or ``("param", name, theta index, expr)``."""
+
+    name: str
+    once: bool
+    condition: sp.Basic
+    atoms: tuple[int, ...]
+    assign: tuple[tuple, ...]
+
+
+def _atom_true(rel: sp.Rel, side: int) -> bool:
+    """Whether a comparison holds when ``lhs - rhs`` is above (1), on (0) or below (-1) 0."""
+    if isinstance(rel, sp.StrictGreaterThan):
+        return side > 0
+    if isinstance(rel, sp.GreaterThan):
+        return side >= 0
+    if isinstance(rel, sp.StrictLessThan):
+        return side < 0
+    return side <= 0  # LessThan
+
+
+def condition_holds(cond: sp.Basic, truth: Mapping[sp.Rel, bool]) -> bool:
+    """A Boolean of comparisons, given the truth of each comparison."""
+    if isinstance(cond, sp.Rel):
+        return truth[cond]
+    if isinstance(cond, sp.And):
+        return all(condition_holds(a, truth) for a in cond.args)
+    if isinstance(cond, sp.Or):
+        return any(condition_holds(a, truth) for a in cond.args)
+    if isinstance(cond, sp.Not):
+        return not condition_holds(cond.args[0], truth)
+    return bool(cond)
+
+
 class CompiledModel:
     """A model compiled to JAX functions. Build with ``model.compile()`` or
     ``CompiledModel(ir)``; solve with ``solve``."""
@@ -361,8 +394,11 @@ class CompiledModel:
         self._lazy: dict = {}
         self._dense = jax.jit(lambda t, y, th, g: self._dense_rows_impl(t, y, th, g, False))
         self._dense_aug = jax.jit(lambda t, y, th, g: self._dense_rows_impl(t, y, th, g, True))
+        self._parse_events()
         self._parse_switches()
         self._switch = jax.jit(self._switch_impl)
+        self._event_values = jax.jit(self._event_values_impl)
+        self._event_jump = jax.jit(self._event_jump_impl, static_argnums=0)
 
     # ------------------------------------------------------------------ public functions
     @property
@@ -1010,6 +1046,7 @@ class CompiledModel:
         for written, a in atoms.items():
             names = {s.name for s in a.free_symbols} | {str(i.base) for i in a.atoms(sp.Indexed)}
             states = {n for n in names if kind.get(n) in ("field", "compartment", "integral")}
+            states |= names & self.assigned_params  # set by events: not fixed for the run
             coords = {n for n in names if kind.get(n) == "axis"}
             vectors = {str(i.base) for i in a.atoms(sp.Indexed)}
             if "t" not in names and not states:
@@ -1163,6 +1200,84 @@ class CompiledModel:
         return np.asarray(
             self._switch(_time(t), jnp.asarray(y)[: self.layout.size], self._th(theta), self.geom)
         )
+
+    # ------------------------------------------------------------------ events
+    def _parse_events(self) -> None:
+        """Compile the events: every comparison in their conditions becomes one value to
+        watch (``event_atoms``, ``lhs - rhs``); each assignment a state slice or a theta
+        slot and its formula."""
+        plan, kind = self.plan, self.plan.tables.kind
+        self.event_atoms: list[sp.Rel] = []
+        index: dict[sp.Rel, int] = {}
+        events = []
+        for e in self.ir.events:
+            wrapped = self._expand(plan.parse(f"1 if ({e.condition}) else 0"))
+            cond = wrapped.args[0][1] if isinstance(wrapped, sp.Piecewise) else sp.true
+            mine = []
+            for a in sorted(cond.atoms(sp.Rel), key=sp.default_sort_key):
+                if a not in index:
+                    index[a] = len(self.event_atoms)
+                    self.event_atoms.append(a)
+                mine.append(index[a])
+            assign = []
+            for i, (target, value) in enumerate(e.assign):
+                expr = plan.parse(value)
+                if kind.get(target) == "parameter":
+                    assign.append(("param", target, self.params.index[target].start, expr))
+                else:
+                    assign.append(("state", target, e.target_where(i), expr))
+            events.append(CompiledEvent(e.name, e.once, cond, tuple(mine), tuple(assign)))
+        self.events: tuple[CompiledEvent, ...] = tuple(events)
+        self.assigned_params: frozenset[str] = frozenset(
+            a[1] for ev in events for a in ev.assign if a[0] == "param"
+        )
+
+    def _event_values_impl(self, t, y, theta, geom):
+        if not self.event_atoms:
+            return jnp.zeros((0,))
+        ev, _ = self._evaluator(t, y, theta, geom)
+        return jnp.stack([jnp.reshape(ev.expr(a.lhs - a.rhs), ()) for a in self.event_atoms])
+
+    def event_values(self, t, y, theta=None) -> np.ndarray:
+        """``lhs - rhs`` of each comparison in the events' conditions at ``(t, y)``."""
+        return np.asarray(
+            self._event_values(
+                _time(t), jnp.asarray(y)[: self.layout.size], self._th(theta), self.geom
+            )
+        )
+
+    def event_truth(self, sides) -> list[bool]:
+        """Whether each event's condition holds, given the side of 0 (1, 0, -1) each
+        comparison's ``lhs - rhs`` is on."""
+        truth = {a: _atom_true(a, int(sd)) for a, sd in zip(self.event_atoms, sides, strict=True)}
+        return [condition_holds(e.condition, truth) for e in self.events]
+
+    def _event_jump_impl(self, k, t, y, theta, geom):
+        """Event ``k`` applied to ``(y, theta)``: every value from the state just before it
+        (as it is, no noise floor), then all targets set together."""
+        ev, state = self._evaluator(t, y, theta, geom, floor=False)
+        new, th = dict(state), theta
+        for kind, target, where, expr in self.events[k].assign:
+            value = ev.expr(expr)
+            if kind == "param":
+                th = th.at[where].set(jnp.reshape(value, ()))
+                continue
+            shape = self.layout.shapes[target]
+            axes = self.layout.axes[target]
+            if axes:
+                v = jnp.broadcast_to(self._on(value, axes, f"event '{self.events[k].name}'"), shape)
+            else:
+                v = jnp.reshape(value, shape)
+            mask = self._mask(target, where)
+            new[target] = v if mask is None else jnp.where(mask > 0, v, state[target])
+        return self.layout.pack(new), th
+
+    def event_jump(self, k: int, t, y, theta) -> tuple[np.ndarray, np.ndarray]:
+        """``(y, theta)`` after event ``k`` at time ``t`` (host arrays)."""
+        y_new, th = self._event_jump(
+            k, _time(t), jnp.asarray(y)[: self.layout.size], jnp.asarray(theta), self.geom
+        )
+        return np.asarray(y_new), np.asarray(th)
 
     # ------------------------------------------------------------------ extinction groups
     def _cell_widths(self) -> np.ndarray:

@@ -1112,7 +1112,7 @@ def _sens_program(cm, model_doses: bool, outputs, p: int):
         x, data = primals
         # a second derivative differentiates the sensitivity run: forward only (a while
         # loop), and not at all through events or the sparse tier's linear solves
-        if cm.extinction_groups or cm.switch_events:
+        if cm.extinction_groups or cm.switch_events or cm.events:
             x = jax_order.refuse(x, jax_order.THROUGH_EVENTS)
         elif jb.tier(cm) == "sparse":
             x = jax_order.refuse(x, _SPARSE_SECOND)

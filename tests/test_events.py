@@ -3,6 +3,7 @@
 """State-triggered events (docs/design/state_events.md): notation, model description,
 validation and reports (step E1)."""
 
+import numpy as np
 import pytest
 
 import tenqsp as tq
@@ -178,7 +179,176 @@ def test_a_group_an_event_sets_counts_as_fed():
     assert fed_from_outside(m.to_ir()) == {"g": True}
 
 
-def test_solving_is_refused_until_the_backends_have_events():
+# --------------------------------------------------------------------------- solving (scipy)
+TIGHT = {"rtol": 1e-10, "atol": 1e-12}
+
+
+def solve(text, span=(0, 10), **kw):
+    return tq.Model.from_text(text).solve(span, times=np.linspace(*span, 11), **TIGHT, **kw)
+
+
+def test_a_jump_at_the_exact_crossing_repeats_and_counts():
+    """Cell division (BIOMD 196 shape): B grows at rate r and halves at 2, so it fires every
+    ln 2 / r; a parameter counts the divisions; the ledger books each halving."""
+    s = solve(
+        """
+model div
+param r=0.5, n=0
+d_t(B) = r*B
+B(0) = 1
+event divide when B > 2:
+    B = B/2
+    n = n + 1
+"""
+    )
+    times = np.array([t for t, _ in s.events])
+    np.testing.assert_allclose(times, 2 * np.log(2) * np.arange(1, 8), rtol=1e-8)
+    assert {nm for _, nm in s.events} == {"divide"} and s.stats["events"] == 7
+    np.testing.assert_allclose(s["B"], np.exp(0.5 * s.t) / 2 ** s["n"], rtol=1e-8)
+    assert list(s["n"]) == [0, 0, 1, 2, 2, 3, 4, 5, 5, 6, 7]
+    assert s.ledger.kinds["B"]["event divide"] == "event"
+    assert max(s.ledger.check().values()) < 1e-12
+
+
+def test_a_timer_that_resets_itself():
+    """BIOMD 612 shape: X counts time; at 2.5 a parameter steps up and X goes back to 0."""
+    s = solve(
+        """
+model timer
+param PTH=0
+d_t(X) = 1
+X(0) = 0
+when X > 2.5:
+    PTH = PTH + 170
+    X = 0
+"""
+    )
+    np.testing.assert_allclose([t for t, _ in s.events], [2.5, 5.0, 7.5], rtol=1e-9)
+    assert list(s["PTH"]) == [0, 0, 0, 170, 170, 340, 340, 340, 510, 510, 510]
+
+
+def test_order_cascades_once_and_not_at_the_start():
+    s = solve(
+        """
+model a
+param x=0, y=0, z=0
+d_t(A) = 1
+A(0) = 0
+event first when A > 3:
+    x = x + 1
+event second when A > 3:
+    y = x
+event late when x > 0.5:
+    z = 7
+event never when A > -1:
+    z = 100
+event reset once when A > 5:
+    A = 0
+"""
+    )
+    names = [(round(t, 9), nm) for t, nm in s.events]
+    assert names == [
+        (3.0, "first"), (3.0, "second"), (3.0, "late"),  # second sees first; late cascades
+        (5.0, "reset"),
+        (8.0, "first"), (8.0, "second"),  # reset is once: no second reset at A = 5
+    ]  # fmt: skip
+    assert s["x"][-1] == 2 and s["y"][-1] == 2 and s["z"][-1] == 7  # never: true at t0
+
+
+def test_a_dose_can_make_a_condition_true():
+    m = tq.Model.from_text(
+        """
+model d
+param fired=0
+d_t(C) = -0.1*C
+dose C at t=4: 10
+when C > 5:
+    fired = fired + 1
+"""
+    )
+    s = m.solve((0, 10), times=np.arange(11.0), **TIGHT)
+    assert s.events == [(4.0, "event1")] and list(s["fired"]) == [0] * 4 + [1] * 7
+
+
+def test_a_slice_of_a_field_and_a_total():
+    s = solve(
+        """
+model f
+axis s categorical [S, R]
+param g[s] = {S: 1, R: 0.5}
+field B(s)
+d_t(B) = g[s]*B
+B(0) = 1
+tot = sum_s(B)
+when tot > 10:
+    B[s=S] = B[s=S]/2
+""",
+        (0, 3),
+    )
+    t1 = s.events[0][0]
+    assert np.exp(t1) + np.exp(0.5 * t1) == pytest.approx(10, rel=1e-7)  # to the solve
+    np.testing.assert_allclose(s["B"][:, 1], np.exp(0.5 * s.t), rtol=1e-8)  # R untouched
+
+
+def test_a_parameter_set_by_an_event_moves_a_condition_on_time():
+    s = solve(
+        """
+model ts
+param tsw=100
+d_t(A) = (1 if t > tsw else 0)
+A(0) = 0
+once when t > 2:
+    tsw = 5
+"""
+    )
+    np.testing.assert_allclose(s["A"], np.maximum(s.t - 5, 0), atol=1e-8)
+    assert list(s["tsw"]) == [100, 100] + [5] * 9
+
+
+def test_an_event_can_push_a_group_below_its_threshold():
+    s = solve(
+        """
+model x
+d_t(B) = 0.1*B
+B(0) = 5
+extinction B below 1
+when t > 3:
+    B = B/100
+"""
+    )
+    assert s.events == [(3.0, "event1")] and s.extinctions == [(3.0, "extinct_B")]
+    assert s["B"][3] == 0.0
+
+
+def test_events_triggering_each_other_endlessly_are_an_error():
+    with pytest.raises(tq.SolverError, match="Events trigger each other endlessly at t = 1"):
+        solve(
+            """
+model e
+param p=0
+d_t(A) = 1
+A(0) = 0
+event up when A > 1:
+    p = 1
+    A = 0
+event down when A < 0.5:
+    A = 2
+"""
+        )
+
+
+def test_outputs_and_the_on_demand_example():
+    s = tq.Model.from_text(ON_DEMAND).solve((0, 72), times=np.linspace(0, 72, 73))
+    names = [nm for _, nm in s.events]
+    assert names[:3] == ["immune", "treat", "diagnosis"]
+    assert s["doses"][-1] == names.count("treat") and s["tdiag"][-1] == s.events[1][0]
+    params = [p.name for p in tq.Model.from_text(ON_DEMAND).to_ir().params]
+    assert s.theta[params.index("doses")] == 0  # sol.theta: the run's own values
+    assert max(s.ledger.check().values()) < 1e-9
+    assert "doses" in s.to_xarray()
+
+
+def test_the_jax_and_native_backends_refuse_events_for_now():
     m = tq.Model.from_text(ON_DEMAND)
-    with pytest.raises(NotImplementedError, match="does not solve them yet"):
-        m.solve((0, 10))
+    with pytest.raises(NotImplementedError, match="Events run on the scipy backend for now"):
+        m.solve((0, 10), backend="jax")

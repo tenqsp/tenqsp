@@ -91,7 +91,18 @@ class Ledger:
 
 
 def build_ledger(
-    cm, T, Y, Q, th, y_initial, doses, t0: float | None = None, removed=(), infusions=()
+    cm,
+    T,
+    Y,
+    Q,
+    th,
+    y_initial,
+    doses,
+    t0: float | None = None,
+    removed=(),
+    infusions=(),
+    jumps=(),
+    path=None,
 ) -> Ledger:
     """Assemble a ``Ledger`` from a solve: output times ``T``, states ``Y``, cumulative
     channel amounts ``Q`` (one column per entry of ``cm.ledger_entries``), the initial state
@@ -103,14 +114,29 @@ def build_ledger(
     A dose or infusion may carry a fifth number, the fraction of it that arrives (a
     bioavailability, ``m.bioavailability``; times are arrival times). Then the dose is
     booked as given and the rest as "not absorbed", so the books close against the
-    regimen."""
+    regimen.
+
+    ``jumps`` are the changes events made, ``(time, state, amount added, label)``, booked
+    under the label (kind "event"); with parameters set by events, ``path`` gives theta from
+    each time on, and the rates at each output time use the values then."""
     initial = {k: float(v) for k, v in cm.amounts(y_initial, th).items()}
     amount = cm.amounts(Y, th)
     moved: dict[str, dict[str, np.ndarray]] = {n: {} for n in cm.layout.names}
     rates: dict[str, dict[str, np.ndarray]] = {n: {} for n in cm.layout.names}
     kinds: dict[str, dict[str, str]] = {n: {} for n in cm.layout.names}
     if cm.ledger_entries:
-        R = np.asarray(cm._over_times(cm._ledger, T, Y, th))
+        if path is not None and len(path) > 1:
+            from tenqsp.backends.scipy_backend import theta_rows
+            from tenqsp.compile import _time
+
+            R = np.asarray(
+                [
+                    cm._ledger(_time(t), np.asarray(y), np.asarray(r), cm.geom)
+                    for t, y, r in zip(T, Y, theta_rows(path, T), strict=True)
+                ]
+            )
+        else:
+            R = np.asarray(cm._over_times(cm._ledger, T, Y, th))
     for j, (target, kind, label) in enumerate(cm.ledger_entries):
         moved[target][label] = Q[:, j]
         rates[target][label] = R[:, j]
@@ -153,4 +179,12 @@ def build_ledger(
                 gone = gone + np.where(T >= te, a, 0.0)
         moved[target]["extinction"] = gone
         kinds[target]["extinction"] = "extinction"
+    for label in dict.fromkeys(lb for *_, lb in jumps):
+        for target in dict.fromkeys(tg for _, tg, _, lb in jumps if lb == label):
+            added = np.zeros_like(T)
+            for te, tg, a, lb in jumps:
+                if tg == target and lb == label:
+                    added = added + np.where(T >= te, a, 0.0)
+            moved[target][label] = added
+            kinds[target][label] = "event"
     return Ledger(t=T, initial=initial, amount=amount, moved=moved, rates=rates, kinds=kinds, t0=t0)
