@@ -194,6 +194,8 @@ compartment volume, a dose amount, a lag or bioavailability, a time in a conditi
 for one that an event sets, and for one with a value per cell of a field. The initial
 conditions read the value at the start time. The native backend and stacked batches do not
 take a series yet; use `backend="jax"` and the default batch.
+[Tutorial 14](../tutorials/14_troughs_and_covariates.ipynb) follows a creatinine clearance
+that falls over five days of dosing, under the three conventions.
 
 ## Many scenarios: `tq.grid` and `sim.batch`
 

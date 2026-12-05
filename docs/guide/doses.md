@@ -407,6 +407,8 @@ ledger books a dose only from its rows after it. `at_dose` is a simulator option
 (`m.simulator(outputs=..., at_dose="before")`), and derivatives (`sim.function`) follow it
 on every backend. A batch takes `tq.before` marks and `at_dose="before"`, but not `"both"`
 (it needs one row per output time); pre-runs end after the doses at their end.
+[Tutorial 14](../tutorials/14_troughs_and_covariates.ipynb) follows troughs over five days
+of dosing.
 
 ## What was given: `sol.doses` and `sol.infusions`
 
