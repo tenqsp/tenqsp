@@ -35,6 +35,7 @@ from __future__ import annotations
 import ast
 import copy
 import dataclasses
+import functools
 import itertools
 import re
 import time
@@ -1251,6 +1252,35 @@ class CompiledModel:
         comparison's ``lhs - rhs`` is on."""
         truth = {a: _atom_true(a, int(sd)) for a, sd in zip(self.event_atoms, sides, strict=True)}
         return [condition_holds(e.condition, truth) for e in self.events]
+
+    def event_truth_jax(self, sides):
+        """``event_truth`` in JAX (sides an array): one Boolean per event."""
+        truth = {}
+        for i, a in enumerate(self.event_atoms):
+            sd = sides[i]
+            if isinstance(a, sp.StrictGreaterThan):
+                truth[a] = sd > 0
+            elif isinstance(a, sp.GreaterThan):
+                truth[a] = sd >= 0
+            elif isinstance(a, sp.StrictLessThan):
+                truth[a] = sd < 0
+            else:
+                truth[a] = sd <= 0
+
+        def holds(c):
+            if isinstance(c, sp.Rel):
+                return truth[c]
+            if isinstance(c, sp.And):
+                return functools.reduce(jnp.logical_and, [holds(x) for x in c.args])
+            if isinstance(c, sp.Or):
+                return functools.reduce(jnp.logical_or, [holds(x) for x in c.args])
+            if isinstance(c, sp.Not):
+                return jnp.logical_not(holds(c.args[0]))
+            return jnp.bool_(bool(c))
+
+        if not self.events:
+            return jnp.zeros(0, dtype=bool)
+        return jnp.stack([jnp.asarray(holds(e.condition)) for e in self.events])
 
     def _event_jump_impl(self, k, t, y, theta, geom):
         """Event ``k`` applied to ``(y, theta)``: every value from the state just before it

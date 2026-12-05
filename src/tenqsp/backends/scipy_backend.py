@@ -59,6 +59,7 @@ MAX_ROUNDS = 100  # rounds of events triggering each other at one instant
 FIRST_STEP_FLOOR = 1e-8  # relative to the segment length; see the module docstring
 _ORDER = {"BDF": 1, "Radau": 3}  # the orders scipy's own starting-step rule uses
 _TINY = float(np.finfo(np.float64).tiny)  # smallest normal number: event offsets
+EPS = float(np.finfo(np.float64).eps)
 
 
 class SolverError(RuntimeError):
@@ -566,7 +567,7 @@ def solve(
             # scipy returns lists, not arrays, when no output time came before the event
             t_seg = np.asarray(res.t, dtype=np.float64)
             y_seg = np.asarray(res.y, dtype=np.float64).reshape(len(y), t_seg.size)
-            keep = t_seg < te
+            keep = t_seg < te - 4 * EPS * abs(te)  # at the event time: after it
             out_t.append(t_seg[keep])
             out_y.append(y_seg[:, keep].T)
             y = res.y_events[i][0].copy()
@@ -731,6 +732,7 @@ def theta_rows(path, T) -> np.ndarray:
     """Theta at each output time, from ``path`` (``(from time, theta)``, in order); at an
     event time the values just after it, as the state."""
     starts = np.array([t for t, _ in path])
+    starts = starts - 4 * EPS * np.abs(starts)  # an output at the event time: after it
     which = np.searchsorted(starts, np.asarray(T), side="right") - 1
     stack = np.stack([p for _, p in path])
     return stack[np.clip(which, 0, len(path) - 1)]

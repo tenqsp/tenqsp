@@ -180,18 +180,7 @@ def test_a_group_an_event_sets_counts_as_fed():
 
 
 # --------------------------------------------------------------------------- solving (scipy)
-TIGHT = {"rtol": 1e-10, "atol": 1e-12}
-
-
-def solve(text, span=(0, 10), **kw):
-    return tq.Model.from_text(text).solve(span, times=np.linspace(*span, 11), **TIGHT, **kw)
-
-
-def test_a_jump_at_the_exact_crossing_repeats_and_counts():
-    """Cell division (BIOMD 196 shape): B grows at rate r and halves at 2, so it fires every
-    ln 2 / r; a parameter counts the divisions; the ledger books each halving."""
-    s = solve(
-        """
+DIVISION = """
 model div
 param r=0.5, n=0
 d_t(B) = r*B
@@ -200,20 +189,8 @@ event divide when B > 2:
     B = B/2
     n = n + 1
 """
-    )
-    times = np.array([t for t, _ in s.events])
-    np.testing.assert_allclose(times, 2 * np.log(2) * np.arange(1, 8), rtol=1e-8)
-    assert {nm for _, nm in s.events} == {"divide"} and s.stats["events"] == 7
-    np.testing.assert_allclose(s["B"], np.exp(0.5 * s.t) / 2 ** s["n"], rtol=1e-8)
-    assert list(s["n"]) == [0, 0, 1, 2, 2, 3, 4, 5, 5, 6, 7]
-    assert s.ledger.kinds["B"]["event divide"] == "event"
-    assert max(s.ledger.check().values()) < 1e-12
 
-
-def test_a_timer_that_resets_itself():
-    """BIOMD 612 shape: X counts time; at 2.5 a parameter steps up and X goes back to 0."""
-    s = solve(
-        """
+TIMER = """
 model timer
 param PTH=0
 d_t(X) = 1
@@ -222,14 +199,8 @@ when X > 2.5:
     PTH = PTH + 170
     X = 0
 """
-    )
-    np.testing.assert_allclose([t for t, _ in s.events], [2.5, 5.0, 7.5], rtol=1e-9)
-    assert list(s["PTH"]) == [0, 0, 0, 170, 170, 340, 340, 340, 510, 510, 510]
 
-
-def test_order_cascades_once_and_not_at_the_start():
-    s = solve(
-        """
+ORDER = """
 model a
 param x=0, y=0, z=0
 d_t(A) = 1
@@ -245,19 +216,8 @@ event never when A > -1:
 event reset once when A > 5:
     A = 0
 """
-    )
-    names = [(round(t, 9), nm) for t, nm in s.events]
-    assert names == [
-        (3.0, "first"), (3.0, "second"), (3.0, "late"),  # second sees first; late cascades
-        (5.0, "reset"),
-        (8.0, "first"), (8.0, "second"),  # reset is once: no second reset at A = 5
-    ]  # fmt: skip
-    assert s["x"][-1] == 2 and s["y"][-1] == 2 and s["z"][-1] == 7  # never: true at t0
 
-
-def test_a_dose_can_make_a_condition_true():
-    m = tq.Model.from_text(
-        """
+DOSE_TRIGGER = """
 model d
 param fired=0
 d_t(C) = -0.1*C
@@ -265,14 +225,8 @@ dose C at t=4: 10
 when C > 5:
     fired = fired + 1
 """
-    )
-    s = m.solve((0, 10), times=np.arange(11.0), **TIGHT)
-    assert s.events == [(4.0, "event1")] and list(s["fired"]) == [0] * 4 + [1] * 7
 
-
-def test_a_slice_of_a_field_and_a_total():
-    s = solve(
-        """
+FIELD_SLICE = """
 model f
 axis s categorical [S, R]
 param g[s] = {S: 1, R: 0.5}
@@ -282,17 +236,9 @@ B(0) = 1
 tot = sum_s(B)
 when tot > 10:
     B[s=S] = B[s=S]/2
-""",
-        (0, 3),
-    )
-    t1 = s.events[0][0]
-    assert np.exp(t1) + np.exp(0.5 * t1) == pytest.approx(10, rel=1e-7)  # to the solve
-    np.testing.assert_allclose(s["B"][:, 1], np.exp(0.5 * s.t), rtol=1e-8)  # R untouched
+"""
 
-
-def test_a_parameter_set_by_an_event_moves_a_condition_on_time():
-    s = solve(
-        """
+TIME_SWITCH = """
 model ts
 param tsw=100
 d_t(A) = (1 if t > tsw else 0)
@@ -300,14 +246,8 @@ A(0) = 0
 once when t > 2:
     tsw = 5
 """
-    )
-    np.testing.assert_allclose(s["A"], np.maximum(s.t - 5, 0), atol=1e-8)
-    assert list(s["tsw"]) == [100, 100] + [5] * 9
 
-
-def test_an_event_can_push_a_group_below_its_threshold():
-    s = solve(
-        """
+WITH_EXTINCTION = """
 model x
 d_t(B) = 0.1*B
 B(0) = 5
@@ -315,15 +255,8 @@ extinction B below 1
 when t > 3:
     B = B/100
 """
-    )
-    assert s.events == [(3.0, "event1")] and s.extinctions == [(3.0, "extinct_B")]
-    assert s["B"][3] == 0.0
 
-
-def test_events_triggering_each_other_endlessly_are_an_error():
-    with pytest.raises(tq.SolverError, match="Events trigger each other endlessly at t = 1"):
-        solve(
-            """
+ENDLESS = """
 model e
 param p=0
 d_t(A) = 1
@@ -334,7 +267,73 @@ event up when A > 1:
 event down when A < 0.5:
     A = 2
 """
-        )
+
+TIGHT = {"rtol": 1e-10, "atol": 1e-12}
+
+
+def solve(text, span=(0, 10), **kw):
+    return tq.Model.from_text(text).solve(span, times=np.linspace(*span, 11), **TIGHT, **kw)
+
+
+def test_a_jump_at_the_exact_crossing_repeats_and_counts():
+    """Cell division (BIOMD 196 shape): B grows at rate r and halves at 2, so it fires every
+    ln 2 / r; a parameter counts the divisions; the ledger books each halving."""
+    s = solve(DIVISION)
+    times = np.array([t for t, _ in s.events])
+    np.testing.assert_allclose(times, 2 * np.log(2) * np.arange(1, 8), rtol=1e-8)
+    assert {nm for _, nm in s.events} == {"divide"} and s.stats["events"] == 7
+    np.testing.assert_allclose(s["B"], np.exp(0.5 * s.t) / 2 ** s["n"], rtol=1e-8)
+    assert list(s["n"]) == [0, 0, 1, 2, 2, 3, 4, 5, 5, 6, 7]
+    assert s.ledger.kinds["B"]["event divide"] == "event"
+    assert max(s.ledger.check().values()) < 1e-12
+
+
+def test_a_timer_that_resets_itself():
+    """BIOMD 612 shape: X counts time; at 2.5 a parameter steps up and X goes back to 0."""
+    s = solve(TIMER)
+    np.testing.assert_allclose([t for t, _ in s.events], [2.5, 5.0, 7.5], rtol=1e-9)
+    assert list(s["PTH"]) == [0, 0, 0, 170, 170, 340, 340, 340, 510, 510, 510]
+
+
+def test_order_cascades_once_and_not_at_the_start():
+    s = solve(ORDER)
+    names = [(round(t, 9), nm) for t, nm in s.events]
+    assert names == [
+        (3.0, "first"), (3.0, "second"), (3.0, "late"),  # second sees first; late cascades
+        (5.0, "reset"),
+        (8.0, "first"), (8.0, "second"),  # reset is once: no second reset at A = 5
+    ]  # fmt: skip
+    assert s["x"][-1] == 2 and s["y"][-1] == 2 and s["z"][-1] == 7  # never: true at t0
+
+
+def test_a_dose_can_make_a_condition_true():
+    m = tq.Model.from_text(DOSE_TRIGGER)
+    s = m.solve((0, 10), times=np.arange(11.0), **TIGHT)
+    assert s.events == [(4.0, "event1")] and list(s["fired"]) == [0] * 4 + [1] * 7
+
+
+def test_a_slice_of_a_field_and_a_total():
+    s = solve(FIELD_SLICE, (0, 3))
+    t1 = s.events[0][0]
+    assert np.exp(t1) + np.exp(0.5 * t1) == pytest.approx(10, rel=1e-7)  # to the solve
+    np.testing.assert_allclose(s["B"][:, 1], np.exp(0.5 * s.t), rtol=1e-8)  # R untouched
+
+
+def test_a_parameter_set_by_an_event_moves_a_condition_on_time():
+    s = solve(TIME_SWITCH)
+    np.testing.assert_allclose(s["A"], np.maximum(s.t - 5, 0), atol=1e-8)
+    assert list(s["tsw"]) == [100, 100] + [5] * 9
+
+
+def test_an_event_can_push_a_group_below_its_threshold():
+    s = solve(WITH_EXTINCTION)
+    assert s.events == [(3.0, "event1")] and s.extinctions == [(3.0, "extinct_B")]
+    assert s["B"][3] == 0.0
+
+
+def test_events_triggering_each_other_endlessly_are_an_error():
+    with pytest.raises(tq.SolverError, match="Events trigger each other endlessly at t = 1"):
+        solve(ENDLESS)
 
 
 def test_outputs_and_the_on_demand_example():
@@ -348,7 +347,110 @@ def test_outputs_and_the_on_demand_example():
     assert "doses" in s.to_xarray()
 
 
-def test_the_jax_and_native_backends_refuse_events_for_now():
-    m = tq.Model.from_text(ON_DEMAND)
-    with pytest.raises(NotImplementedError, match="Events run on the scipy backend for now"):
-        m.solve((0, 10), backend="jax")
+# --------------------------------------------------------------------------- JAX (step E3)
+SAME_ON_BOTH = [
+    (DIVISION, (0, 10)), (TIMER, (0, 10)), (ORDER, (0, 10)), (DOSE_TRIGGER, (0, 10)),
+    (FIELD_SLICE, (0, 3)), (TIME_SWITCH, (0, 10)), (WITH_EXTINCTION, (0, 10)),
+    (ON_DEMAND, (0, 72)),
+]  # fmt: skip
+
+
+@pytest.mark.parametrize("text, span", SAME_ON_BOTH, ids=[t.split()[1] for t, _ in SAME_ON_BOTH])
+def test_the_jax_backend_fires_the_same_events_as_scipy(text, span):
+    m = tq.Model.from_text(text)
+    kw = {"times": np.linspace(*span, 11), **TIGHT}
+    a, b = m.solve(span, **kw), m.solve(span, backend="jax", **kw)
+    assert [nm for _, nm in a.events] == [nm for _, nm in b.events]
+    np.testing.assert_allclose([t for t, _ in b.events], [t for t, _ in a.events], rtol=1e-8)
+    for k in a.states:
+        np.testing.assert_allclose(b[k], a[k], rtol=1e-6, atol=1e-9)
+    for k in a.parameters:
+        np.testing.assert_allclose(b[k], a[k], rtol=1e-9)
+    assert [g for _, g in b.extinctions] == [g for _, g in a.extinctions]
+    assert max(b.ledger.check().values()) < 1e-9
+
+
+def test_events_triggering_each_other_endlessly_are_an_error_on_jax_too():
+    with pytest.raises(tq.SolverError, match="Events trigger each other endlessly at t = 1"):
+        tq.Model.from_text(ENDLESS).solve((0, 10), backend="jax")
+
+
+TD_OF_T = """
+model td
+param mu=0.5, Bt=10, td=0, dose=2
+d_t(B) = mu*B
+d_t(X) = td - X
+B(0) = 1
+event mark once when B > Bt:
+    td = t
+    X = X + dose
+"""
+
+
+def forward_vs_differences(text, out, wrt, times, span, tol=TIGHT):
+    """d out / d wrt: forward derivatives through the events (JAX) against central
+    differences of scipy solves at a tighter tolerance."""
+    import jax
+    import jax.numpy as jnp
+
+    m = tq.Model.from_text(text)
+    f = m.simulator(outputs=[out], **tol).function(
+        tq.Scenario(times=times), wrt=wrt, derivatives="forward"
+    )
+    x = jnp.asarray(f.x0)
+    got = np.asarray(jax.jacfwd(lambda v: f(v)[out])(x))
+    base = dict(zip(wrt, np.asarray(f.x0), strict=True))
+    want = []
+    for name in wrt:
+        h = 1e-6 * max(1.0, abs(base[name]))
+        ends = [
+            m.solve(span, times=times, params={**base, name: base[name] + e}, rtol=1e-12,
+                    atol=1e-14)[out]
+            for e in (h, -h)
+        ]  # fmt: skip
+        want.append((ends[0] - ends[1]) / (2 * h))
+    return got, np.stack(want, axis=-1)
+
+
+@pytest.mark.parametrize(
+    "text, out, wrt, times, span",
+    [
+        (DIVISION.replace("n=0", "n=0, cap=2").replace("B > 2", "B > cap"), "B", ["r", "cap"],
+         [0.5, 1.5, 3.0, 5.0, 9.0], (0, 10)),
+        (TD_OF_T, "X", ["mu", "Bt", "dose"], [1.0, 5.0, 8.0], (0, 10)),
+        (TIME_SWITCH.replace("tsw=100", "tsw=100, ton=2").replace("t > 2", "t > ton")
+         .replace("tsw = 5", "tsw = ton + 3"), "A", ["ton"], [1.0, 4.0, 6.0, 9.0], (0, 10)),
+    ],
+    ids=["division", "time-of-event", "event-moves-a-switch"],
+)  # fmt: skip
+def test_forward_derivatives_through_events(text, out, wrt, times, span):
+    """The event time moves with the parameters (dt* = -dg / (dg/dt)); the jump is
+    differentiated through (C = C + dose, td = t, a parameter that moves a switch)."""
+    got, want = forward_vs_differences(text, out, wrt, times, span)
+    np.testing.assert_allclose(got, want, rtol=1e-6, atol=1e-7 * np.max(np.abs(want)))
+
+
+def test_forward_derivatives_of_the_on_demand_example():
+    """Up to 60 h (the treatment at 65 h is a near touch of Btreat: whether it fires
+    depends on the tolerance)."""
+    got, want = forward_vs_differences(
+        ON_DEMAND,
+        "C",
+        ["mu", "Btreat", "dose", "ke"],
+        [5.0, 12.0, 30.0, 60.0],
+        (0, 72),
+        tol={"rtol": 1e-9, "atol": 1e-6},
+    )
+    np.testing.assert_allclose(got, want, rtol=1e-4, atol=1e-6 * np.max(np.abs(want)))
+
+
+def test_reverse_derivatives_through_events_are_not_available_yet():
+    sim = tq.Model.from_text(DIVISION).simulator(outputs=["B"])
+    with pytest.raises(NotImplementedError, match="derivatives='forward'"):
+        sim.function(tq.Scenario(times=[1.0, 5.0]), wrt=["r"], derivatives="reverse")
+
+
+def test_the_native_backend_refuses_events():
+    from tenqsp.backends.native.program import unsupported
+
+    assert "events" in unsupported(tq.Model.from_text(ON_DEMAND).compile(), "forward")

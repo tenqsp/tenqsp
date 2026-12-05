@@ -170,6 +170,8 @@ def solve(
         extinctions.append((te, g.name))
         for member in dict.fromkeys(g.group):
             removed.append((te, member, float(rec_amount[r_, cm.layout.names.index(member)])))
+    fired, jumps, path = _event_records(cm, out, th, t0)
+    stats["events"] = len(fired)
     book = None
     lag, frac = run.lag, run.frac
     infused = [  # (start, stop, target, rate, fraction arriving), as arrived
@@ -184,8 +186,10 @@ def solve(
             for td, tg, a, i in zip(run.b_time, run.b_target, amounts, run.b_index, strict=True)
             if td + lag[i] <= t1
         ]
-        book = build_ledger(cm, t_out, Y, Z[:, n:], th, y_initial, given, t0, removed, infused)
-    sol = _solution(cm, t_out, Y, th, "BDF (JAX)", stats, [], book, extinctions)
+        book = build_ledger(
+            cm, t_out, Y, Z[:, n:], th, y_initial, given, t0, removed, infused, jumps, path
+        )
+    sol = _solution(cm, t_out, Y, th, "BDF (JAX)", stats, [], book, extinctions, fired, path)
     sol.doses = doses
     sol.infusions = [(float(a), float(b), tg, float(r * f)) for a, b, tg, r, f in infused]
     user_atol = float(atol_states) if atol_states.ndim == 0 else atol_states.copy()
@@ -198,6 +202,37 @@ def solve(
     }
     warn_negative(cm, sol, atol_states)
     return sol
+
+
+def _event_records(cm, out, th, t0):
+    """The events that fired (time, name), their jumps for the ledger (time, state, amount
+    added, label) and theta from each firing on (``path``), from the run's records."""
+    if not cm.events:
+        return [], [], [(t0, np.asarray(th).copy())]
+    rec = out["erec"]
+    count = int(rec["n"])
+    t_ = np.asarray(rec["t"])[:count]
+    e_ = np.asarray(rec["e"])[:count]
+    amount = np.asarray(rec["amount"])[:count]
+    thetas = np.asarray(rec["theta"])[:count]
+    fired, jumps, path = [], [], [(t0, np.asarray(th).copy())]
+    for r_ in range(count):
+        ev = cm.events[int(e_[r_])]
+        fired.append((float(t_[r_]), ev.name))
+        for target in dict.fromkeys(a[1] for a in ev.assign if a[0] == "state"):
+            jumps.append(
+                (float(t_[r_]), target, float(amount[r_, cm.layout.names.index(target)]),
+                 f"event {ev.name}")
+            )  # fmt: skip
+        if cm.assigned_params:
+            p = thetas[r_].copy()
+            path.append((float(t_[r_]), p))
+    slot = cm.plan.switch_slot
+    for _, p in path:
+        if slot is not None:
+            p[slot] = np.nan
+        p[cm.floor_slots] = np.nan
+    return fired, jumps, path
 
 
 class _Run:
@@ -354,6 +389,16 @@ def _check(cm, out, run) -> list:
         )
     if status == BAD_ARRIVAL:
         raise SolverError("A lag or bioavailability is below 0 or not finite.")
+    if status == ENDLESS_EVENTS:
+        raise SolverError(
+            f"Events trigger each other endlessly at t = {float(out['t']):g} (more than "
+            f"{MAX_ROUNDS} rounds)."
+        )
+    if status == TOO_MANY_FIRINGS:
+        raise SolverError(
+            f"More than {EVENT_RECORDS} event firings in one run on the JAX backend; use "
+            "backend='scipy' for this run."
+        )
     if status in (BAD_REGIMEN, SWITCH_CAPACITY):  # pragma: no cover - the host checks first
         raise SolverError(f"The run cannot start: status {status}.")
     if status == TOO_MANY_EVENTS:
@@ -398,6 +443,10 @@ TINY = float(np.finfo(np.float64).tiny)  # as the scipy backend: event offsets
 MAX_EVENTS = 10_000  # as the scipy backend
 TOO_MANY_EVENTS = 4
 TOO_MANY_EXTINCTIONS = 5
+ENDLESS_EVENTS = 10  # events triggering each other at one instant, more than MAX_ROUNDS rounds
+TOO_MANY_FIRINGS = 11  # more event firings than EVENT_RECORDS
+EVENT_RECORDS = 1024  # event firings recorded per run (time, event, amounts added, theta)
+MAX_ROUNDS = 100  # as the scipy backend
 BAD_ARRIVAL = 6  # a lag or bioavailability below 0 (checked on the host before a solve)
 BAD_REGIMEN = 7  # a dose or infusion before the start, or a negative amount, rate or duration
 SWITCH_CAPACITY = 8  # more switch times than the slots sized at the scenario's values
@@ -449,10 +498,10 @@ def _program(
     with Z the zeroing of the groups that die there. These are the derivatives of the exact
     solution, computed to the solver's tolerance (the replay's are those of the computed
     solution, to round-off)."""
-    if cm.events:  # TODO(events E3): events in the JAX solve
+    if cm.events and (record or steer):  # TODO(events E4): the replay through events
         raise NotImplementedError(
-            "Events run on the scipy backend for now (backend='scipy'); the JAX backend has "
-            "them in a later step."
+            "Reverse derivatives through events (when …: blocks) are not available yet; "
+            "forward derivatives (derivatives='forward') are."
         )
     if record and ledger:
         raise ValueError("A recorded run has no ledger.")
@@ -483,6 +532,11 @@ def _program(
     floor_nf = np.array([groups[i].noise_floor for i in floorable], dtype=bool)
     floor_slot = np.array(cm.floor_slots, dtype=np.int64)
     names = cm.layout.names
+    NE, NA = len(cm.events), len(cm.event_atoms)  # events, and the comparisons they watch
+    uses = np.zeros((NE, NA), dtype=bool)
+    for k_, e_ in enumerate(cm.events):
+        uses[k_, list(e_.atoms)] = True
+    once_ = np.array([e_.once for e_ in cm.events], dtype=bool)
     state_name = np.zeros(n, dtype=np.int64)
     for li, name in enumerate(names):
         state_name[cm.layout.slices[name]] = li
@@ -622,11 +676,13 @@ def _program(
             hit = b_time == at
             return z.at[b_index].add(jnp.where(hit, rise, 0.0))
 
-        def segment_inputs(a, armed, died):
-            """theta and the infusion input of the segment starting at ``a``."""
+        def segment_inputs(a, armed, died, th_run=None):
+            """theta and the infusion input of the segment starting at ``a`` (``th_run``: the
+            run's theta, with the values events set; default the starting one)."""
+            th_run = theta if th_run is None else th_run
             b, _ = next_boundary(a)
             mid = 0.5 * (a + jnp.minimum(b, t1))
-            th = theta if slot is None else theta.at[slot].set(mid)
+            th = th_run if slot is None else th_run.at[slot].set(mid)
             th = with_floors(th, armed, died)
             on = (i_start <= mid) & (mid < i_stop)
             return th, jnp.zeros(n_all).at[i_index].add(jnp.where(on, i_rise, 0.0)), on
@@ -664,9 +720,99 @@ def _program(
         def seg_cond(s):
             return (s["a"] < t1) & (s["status"] == OK)
 
-        def ev_raw(t, z, th):  # the events' values (groups, then switches), theta's measure
+        def ev_raw(t, z, th):  # the events' values (groups, switches, then the comparisons
+            # of event conditions), theta's measure
             v = (cm._measure_impl(th, geom)[None, :] * members) @ z[:n] - thr
-            return jnp.concatenate([v, switch_values(t, z, th)]) if E else v
+            parts = [v]
+            if E:
+                parts.append(switch_values(t, z, th))
+            if NA:
+                parts.append(cm._event_values_impl(t, z[:n], th, geom))
+            return jnp.concatenate(parts)
+
+        # ---------------------------------------------------------------- events
+        def atom_values(t, z, th):
+            return cm._event_values_impl(t, z[:n], th, geom)
+
+        def atom_sides(t, z, th, pin, pin_on):
+            """The side of 0 of each comparison; a pinned one (just crossed, its value ~0)
+            keeps its side until its value is on that side by itself."""
+            v = atom_values(t, z, th)
+            sd = jnp.sign(v)
+            pin_on = pin_on & (sd != pin)
+            return jnp.where(pin_on, pin, sd), v, pin_on
+
+        def cascade(t, z, th, was, may, pin, pin_on, erec):
+            """Fire the events whose condition went from false to true, in written order,
+            each seeing the ones before; again while one fires (as the scipy backend).
+            Returns the new state and theta, and which events fired in which round."""
+
+            def body(c):
+                z, th, was, may, pin_on, erec, fires, rnd, _ = c
+                sd, v, pin_on = atom_sides(t, z, th, pin, pin_on)
+                truth = cm.event_truth_jax(sd)
+                now = jnp.bool_(False)
+                for k in range(NE):
+                    fire = truth[k] & ~was[k] & may[k]
+                    was = was.at[k].set(fire | truth[k])
+                    y_new, th_new = cm._event_jump_impl(k, t, z[:n], th, geom)
+                    added = jax.ops.segment_sum(
+                        (y_new - z[:n]) * measure, jnp.asarray(state_name), len(names)
+                    )
+                    z = jnp.where(fire, z.at[:n].set(y_new), z)
+                    th = jnp.where(fire, th_new, th)
+                    may = may.at[k].set(may[k] & ~(fire & once_[k]))
+                    j = jnp.minimum(erec["n"], EVENT_RECORDS - 1)
+                    erec = {
+                        "t": jnp.where(fire, erec["t"].at[j].set(t), erec["t"]),
+                        "e": jnp.where(fire, erec["e"].at[j].set(k), erec["e"]),
+                        "amount": jnp.where(fire, erec["amount"].at[j].set(added), erec["amount"]),
+                        "theta": jnp.where(fire, erec["theta"].at[j].set(th), erec["theta"]),
+                        "n": erec["n"] + jnp.where(fire, 1, 0),
+                    }
+                    fires = fires.at[jnp.minimum(rnd, MAX_ROUNDS - 1), k].set(fire)
+                    v_new = atom_values(t, z, th)
+                    pin_on = pin_on & ~(fire & (v_new != v))  # moved by the jump
+                    sd, v, pin_on = atom_sides(t, z, th, pin, pin_on)
+                    truth = cm.event_truth_jax(sd)
+                    was = jnp.where(fire, was & truth, was)  # conditions the jump made false
+                    now = now | fire
+                return z, th, was, may, pin_on, erec, fires, rnd + 1, now
+
+            def cond(c):
+                return (c[7] == 0) | (c[8] & (c[7] <= MAX_ROUNDS))
+
+            fires0 = jnp.zeros((MAX_ROUNDS, NE), dtype=bool)
+            out = jax.lax.while_loop(
+                cond, body, (z, th, was, may, pin_on, erec, fires0, jnp.int64(0), jnp.bool_(True))
+            )
+            z, th, was, may, pin_on, erec, fires, rnd, still = out
+            endless = still & (rnd > MAX_ROUNDS)
+            return z, th, was, may, pin_on, erec, fires, rnd, jnp.any(fires), endless
+
+        def settle_map(y, th, t, zm1, dose_hit, rise_in, fires, rounds, zm2):
+            """What happens at one instant, as a function of the state and theta with every
+            decision fixed (for the derivatives): groups ``zm1`` zeroed, doses, the events that
+            fired in each round, then groups ``zm2`` zeroed."""
+            if G:
+                keep1 = ~jnp.any(zm1[:, None] & members, axis=0)
+                y = y.at[:n].set(jnp.where(keep1, y[:n], 0.0))
+            y = y.at[b_index].add(jnp.where(dose_hit, rise_in, 0.0))
+
+            def body(r, c):
+                y, th = c
+                for k in range(NE):
+                    y_new, th_new = cm._event_jump_impl(k, t, y[:n], th, geom)
+                    f = fires[r, k]
+                    y = jnp.where(f, y.at[:n].set(y_new), y)
+                    th = jnp.where(f, th_new, th)
+                return y, th
+
+            y, th = jax.lax.fori_loop(0, jnp.minimum(rounds, MAX_ROUNDS), body, (y, th))
+            if G:
+                keep2 = ~jnp.any(zm2[:, None] & members, axis=0)
+                y = y.at[:n].set(jnp.where(keep2, y[:n], 0.0))
+            return y, th
 
         def event_jump(r, k, th, u, S, z_ev, zm, armed_ev, died_ev, dosed, b, d_watch):
             """Forward sensitivities just after the event that ended this segment (``forward``
@@ -701,34 +847,116 @@ def _program(
 
             return jax.vmap(one)(S, theta_dot, rise_dot)
 
+        def across_events(at, at_dot, y_before, z_after, S, Td, f_before, th, armed_after,
+                          died_after, th_after, fires, rounds, zm2):  # fmt: skip
+            """As ``across``, with the events that fired at the boundary: s+ = J (s- + rise +
+            f- at_dot) + J_theta theta_dot - f+ at_dot, J the instant's map (``settle_map``);
+            theta_dot changes where events set parameters."""
+            hit = b_time == at
+            th_a, u_a, _ = segment_inputs(at, armed_after, died_after, th_after)
+            f_after = rhs(at, z_after, th_a, geom) + u_a
+            none = jnp.zeros(G, dtype=bool)
+
+            def one(at_dot, s_, theta_dot, rise_dot):  # the instant's time moves too (t = ...)
+                _, (s_out, thd_out) = jax.jvp(
+                    lambda yy, th_, rr, ti: settle_map(
+                        yy, th_, ti, none, hit, rr, fires, rounds, zm2
+                    ),
+                    (y_before, th, rise, at),
+                    (s_ + f_before * at_dot, theta_dot, rise_dot, at_dot),
+                )
+                return s_out - f_after * at_dot, thd_out
+
+            return jax.vmap(one)(at_dot, S, Td, rise_dot)
+
+        def event_jump_events(r, k, th, u, S, Td, z_after, armed_after, died_after, th_after,
+                              zm1, dosed, b, d_all, fires, rounds, zm2):  # fmt: skip
+            """As ``event_jump``, through the whole instant (groups zeroed, doses, the events
+            that fired, groups zeroed again) by the derivative of ``settle_map``."""
+            t_e, y_e = r.t, r.y
+            grad_g = jax.grad(lambda zz: ev_raw(t_e, zz, th)[k])(y_e)
+            is_cond = k >= G  # a switch or an event's comparison
+            v_dir = d_all[jnp.maximum(k - G, 0)] if d_all.shape[0] else 0.0
+            f_mid = rhs(t_e, y_e, th, geom) + u
+            rate0 = jnp.vdot(grad_g, f_mid)
+            before = jnp.where(v_dir != 0, -v_dir, -jnp.sign(rate0))
+            norm = jnp.sqrt(jnp.sum(grad_g**2))
+            nudge = 1e-8 * jnp.max(jnp.abs(y_e)) / jnp.where(norm == 0, 1.0, norm)
+            off = jnp.where(is_cond, nudge, 0.0) * grad_g
+            g_t = jax.jvp(lambda tt: ev_raw(tt, y_e, th)[k], (t_e,), (jnp.ones_like(t_e),))[1]
+            # a condition on time and parameters only (a parameter set by events) does not see
+            # the state's nudge: read it just off the crossing in time instead
+            on_time = is_cond & (norm == 0) & (g_t != 0)
+            dt_off = jnp.where(on_time, 1e-8 * jnp.maximum(1.0, jnp.abs(t_e)), 0.0) * jnp.sign(g_t)
+            f_before = rhs(t_e + before * dt_off, y_e + before * off, th, geom) + u
+            th_n, u_n, _ = segment_inputs(t_e, armed_after, died_after, th_after)
+            f_after = rhs(t_e - before * dt_off, z_after - before * off, th_n, geom) + u_n
+            rate = g_t + jnp.vdot(grad_g, f_before)
+            hit = (b_time == b) & dosed
+
+            def one(s_, theta_dot, rise_dot):
+                dg = jax.jvp(lambda zz, tt: ev_raw(t_e, zz, tt)[k], (y_e, th), (s_, theta_dot))[1]
+                dt = -dg / jnp.where(rate == 0, 1.0, rate)
+                _, (s_out, thd_out) = jax.jvp(
+                    lambda yy, th_, rr, ti: settle_map(
+                        yy, th_, ti, zm1, hit, rr, fires, rounds, zm2
+                    ),
+                    (y_e, th, rise, t_e),
+                    (s_ + f_before * dt, theta_dot, rise_dot, dt),
+                )
+                return s_out - f_after * dt, thd_out
+
+            return jax.vmap(one)(S, Td, rise_dot)
+
         def seg_body(s):
             a = s["a"]
             b, b_which = next_boundary(a)
             b = jnp.minimum(b, t1)
             mid = 0.5 * (a + b)
-            th_base = theta if slot is None else theta.at[slot].set(mid)
+            th_run = s["theta"] if NE else theta  # with the values events have set
+            thd = s["thd"] if (NE and carry) else (theta_dot if carry else None)
+            th_base = th_run if slot is None else th_run.at[slot].set(mid)
             th = with_floors(th_base, s["armed"], s["died"])
             armed, died = s["armed"], s["died"]
             on = (i_start <= mid) & (mid < i_stop)
             u = jnp.zeros(n_all).at[i_index].add(jnp.where(on, i_rise, 0.0))
             d = jnp.where(s["fresh"], aim(a, s["z"], th), s["d"]) if E else s["d"]
             d_watch = d
+            if NE:  # the comparisons of events that may still fire, away from their side
+                pin, pin_on = s["pin"], s["pin_on"]
+                sd_fresh, _, pin_fresh = atom_sides(a, s["z"], th, pin, pin_on)
+                sd = jnp.where(s["fresh"], sd_fresh, s["sd"])
+                pin_on = jnp.where(s["fresh"], pin_fresh, pin_on)
+                active = jnp.any(s["may"][:, None] & jnp.asarray(uses), axis=0)
+                da = -sd  # watched direction of each comparison
+            else:
+                da = jnp.zeros(0)
+            d_all = jnp.concatenate([d, da])  # switches, then comparisons
 
             def fun(t, z):
                 return rhs(t, z, th, geom) + u
 
-            def events(t, z):  # groups, then switches, as the scipy backend's watch list
+            def events(t, z):  # groups, switches, comparisons: the scipy backend's watch list
                 v = switch_values(t, z, th) if E else jnp.zeros(0)
                 sw = jnp.where(d == 0, jnp.abs(v) - TINY, v - d * TINY)
-                return jnp.concatenate([totals(z) - thr, sw])
+                parts = [totals(z) - thr, sw]
+                if NA:
+                    va = atom_values(t, z, th)
+                    ga = jnp.where(da == 0, jnp.abs(va) - TINY, va - da * TINY)
+                    parts.append(jnp.where(active, ga, 1.0))  # not watched: never crosses
+                return jnp.concatenate(parts)
 
-            event_dir = jnp.concatenate([jnp.where(armed, -1.0, 1.0), jnp.where(d == 0, 1.0, d)])
+            event_dir = jnp.concatenate(
+                [jnp.where(armed, -1.0, 1.0), jnp.where(d == 0, 1.0, d)]
+                + ([jnp.where(active & (da != 0), da, 1.0)] if NA else [])
+            )
 
             def jac(t, z):  # the coloured Jacobian (infusions are constant: no part of it)
                 return jac_of(t, z, th)
 
             sens = None
             if carry:
+                theta_dot_seg = thd
 
                 def u_along(i_rise_dot):
                     return jnp.zeros(n_all).at[i_index].add(jnp.where(on, i_rise_dot, 0.0))
@@ -744,10 +972,10 @@ def _program(
 
                 def fun_s(t, z, s_):  # the derivative of fun along (s_, the direction)
                     if not P:
-                        return along(t, z, s_, theta_dot, u_dot)
+                        return along(t, z, s_, theta_dot_seg, u_dot)
                     S_ = s_.reshape(P, n_all)
                     return jax.vmap(along, in_axes=(None, None, 0, 0, 0))(
-                        t, z, S_, theta_dot, u_dot
+                        t, z, S_, theta_dot_seg, u_dot
                     ).reshape(-1)
 
                 sens = (fun_s, s["zs"].reshape(-1))
@@ -766,8 +994,8 @@ def _program(
                 ys=s["ys"],
                 i_out=s["i_out"],
                 out_before=b,
-                events=events if (E or G) else None,
-                event_dir=event_dir if (E or G) else None,
+                events=events if (E or G or NA) else None,
+                event_dir=event_dir if (E or G or NA) else None,
                 record=s["steps"] if record else None,
                 rec_base=s["n_steps"],
                 skip=~seg_cond(s),
@@ -804,7 +1032,7 @@ def _program(
             if E:
                 ks = jnp.maximum(r.event - G, 0)
                 d_ev = aim(r.t, z_ev, with_floors(th_base, armed_ev, died | zm))
-                flip = at_event & (r.event >= G) & (d[ks] != 0)
+                flip = at_event & (r.event >= G) & (r.event < G + E) & (d[ks] != 0)
                 d_ev = d_ev.at[ks].set(jnp.where(flip, -d[ks], d_ev[ks]))
                 d = jnp.where(at_event, d_ev, d)
             # an event exactly at the boundary (its root is the segment's end): the boundary's
@@ -812,6 +1040,62 @@ def _program(
             dosed = at_event & (r.t >= b)
             z_ev = jnp.where(dosed, apply_doses(z_ev, b), z_ev)
             armed_ev = armed_ev | (dosed & (totals(z_ev) >= thr))
+            ev_next = {}
+            th_next = th_run
+            if NE:  # events at this instant: a boundary reached (after its doses) or an event
+                inst = ok | at_event
+                t_i = jnp.where(ok, b, r.t)
+                k_atom = r.event - G - E
+                at_atom = at_event & (k_atom >= 0)
+                ka = jnp.maximum(k_atom, 0)
+                v_at = atom_values(r.t, z_ev, th)[ka]
+                side_new = jnp.where(sd[ka] != 0, -sd[ka], jnp.sign(v_at))
+                pin_i = jnp.where(at_atom, pin.at[ka].set(side_new), pin)
+                pin_on_i = jnp.where(at_atom, pin_on.at[ka].set(True), pin_on)
+                z_pre = jnp.where(ok, z_ok, z_ev)
+                armed_pre = jnp.where(ok, armed_ok, armed_ev)
+                z_c, th_c, was_c, may_c, pin_on_c, erec_c, fires, rounds, fired, endless = cascade(
+                    t_i, z_pre, th, s["was"], s["may"], pin_i, pin_on_i, s["erec"]
+                )
+                fired = fired & inst
+                # groups again: an event may have moved one across its threshold
+                zm2 = jnp.zeros(G, dtype=bool)
+                rec_c, armed_c = rec, armed_pre
+                tot_c = totals(z_c)
+                for j in range(G):
+                    z_c, armed_c, rec_c, zm2 = extinct(
+                        j, t_i, z_c, armed_c, rec_c, fired & armed_c[j] & (tot_c[j] <= thr[j]), zm2
+                    )
+                    armed_c = jnp.where(
+                        fired & ~armed_c[j] & (tot_c[j] >= thr[j]), armed_c.at[j].set(True), armed_c
+                    )
+                rec = jax.tree_util.tree_map(lambda x, y: jnp.where(inst, x, y), rec_c, rec)
+                z_ok = jnp.where(ok, z_c, z_ok)
+                z_ev = jnp.where(at_event, z_c, z_ev)
+                armed_ok = jnp.where(ok, armed_c, armed_ok)
+                armed_ev = jnp.where(at_event, armed_c, armed_ev)
+                th_next = jnp.where(inst, th_c, th_run)
+                if E:  # events may have moved the switches: aim again (the one that switched
+                    # watches for the way back)
+                    d_re = aim(r.t, z_ev, with_floors(th_next, armed_ev, died | zm | zm2))
+                    flip = at_event & (r.event >= G) & (r.event < G + E) & (d_watch[ks] != 0)
+                    d_re = d_re.at[ks].set(jnp.where(flip, -d_watch[ks], d_re[ks]))
+                    d = jnp.where(at_event & fired, d_re, d)
+                sd_c, _, pin_on_c = atom_sides(t_i, z_c, th_next, pin_i, pin_on_c)
+                ev_next = {
+                    "was": jnp.where(inst, was_c, s["was"]),
+                    "may": jnp.where(inst, may_c, s["may"]),
+                    "pin": jnp.where(inst, pin_i, pin),
+                    "pin_on": jnp.where(inst, pin_on_c, pin_on),
+                    "sd": jnp.where(inst, sd_c, sd),
+                    "erec": jax.tree_util.tree_map(
+                        lambda x, y: jnp.where(inst, x, y), erec_c, s["erec"]
+                    ),
+                    "theta": th_next,
+                }
+                zm_all = zm | jnp.where(inst, zm2, False)
+            else:
+                zm_all = zm
             z_end = jnp.where(ok, z_ok, jnp.where(at_event, z_ev, r.y))
             if carry:
                 r_s = r.s.reshape(P, n_all) if P else r.s
@@ -822,17 +1106,29 @@ def _program(
                     axis=-1,
                 )
                 b_dot = jnp.where(b < t1, cands_dot[..., b_which], 0.0)
-                zs_ok = across(b, b_dot, r.y, z_ok, r_s, fun(b, r.y), armed_ok, died)
-                if P and (G or E):
-                    zs_ev = event_jump(
-                        r, k, th, u, r_s, z_ev, zm, armed_ev, died | zm, dosed, b, d_watch
-                    )
+                if NE and P:
+                    died_n = jnp.where(ok, died, died | zm_all)
+                    zs_ok, thd_ok = across_events(
+                        b, b_dot, r.y, z_ok, r_s, thd, fun(b, r.y), th, armed_ok, died, th_next,
+                        fires, rounds, zm2,
+                    )  # fmt: skip
+                    zs_ev, thd_ev = event_jump_events(
+                        r, k, th, u, r_s, thd, z_ev, armed_ev, died_n, th_next, zm, dosed, b,
+                        d_all, fires, rounds, zm2,
+                    )  # fmt: skip
+                    ev_next["thd"] = jnp.where(ok, thd_ok, jnp.where(at_event, thd_ev, thd))
                 else:
-                    zs_ev = jnp.where(z_ev == r.y, r_s, 0.0)  # zeroed there: no derivative
+                    zs_ok = across(b, b_dot, r.y, z_ok, r_s, fun(b, r.y), armed_ok, died)
+                    if P and (G or E):
+                        zs_ev = event_jump(
+                            r, k, th, u, r_s, z_ev, zm, armed_ev, died | zm, dosed, b, d_watch
+                        )
+                    else:
+                        zs_ev = jnp.where(z_ev == r.y, r_s, 0.0)  # zeroed there: no derivative
                 zs_end = jnp.where(ok, zs_ok, jnp.where(at_event, zs_ev, r_s))
             armed = jnp.where(ok, armed_ok, jnp.where(at_event, armed_ev, armed))
-            died = jnp.where(at_event, died | zm, died)
-            switched = at_event & (r.event >= G)
+            died = jnp.where(at_event, died | zm_all, jnp.where(ok, died | (zm_all & ~zm), died))
+            switched = at_event & (r.event >= G) & (r.event < G + E)
             extra = {}
             if record:  # this segment, for the replay
                 j = jnp.minimum(s["segments"], record)  # past the end: dropped
@@ -860,6 +1156,9 @@ def _program(
             status = jnp.where(at_event, OK, r.status)
             status = jnp.where(n_events > MAX_EVENTS, TOO_MANY_EVENTS, status)
             status = jnp.where(rec["n"] > EXTINCTION_RECORDS, TOO_MANY_EXTINCTIONS, status)
+            if NE:
+                status = jnp.where(endless & inst, ENDLESS_EVENTS, status)
+                status = jnp.where(ev_next["erec"]["n"] > EVENT_RECORDS, TOO_MANY_FIRINGS, status)
             return {
                 "a": jnp.where(ok, b, r.t),
                 "z": z_end,
@@ -884,6 +1183,7 @@ def _program(
                 "most_steps": jnp.maximum(s["most_steps"], r.n_steps),
                 **extra,
                 **({"zs": zs_end} if carry else {}),
+                **ev_next,
             }
 
         zero = jnp.int64(0)
@@ -918,6 +1218,26 @@ def _program(
             "segments": zero,
             "most_steps": zero,  # the most steps in one segment (max_steps is per segment)
         }
+        if NE:  # events: never at the start (their conditions after the doses at t0)
+            pin0 = jnp.zeros(NA)
+            sd0, _, _ = atom_sides(t0, z_start, theta, pin0, jnp.zeros(NA, dtype=bool))
+            state.update(
+                theta=theta,
+                was=cm.event_truth_jax(sd0),
+                may=jnp.ones(NE, dtype=bool),
+                pin=pin0,
+                pin_on=jnp.zeros(NA, dtype=bool),
+                sd=sd0,
+                erec={
+                    "t": jnp.full(EVENT_RECORDS, jnp.nan),
+                    "e": jnp.full(EVENT_RECORDS, -1, dtype=jnp.int64),
+                    "amount": jnp.zeros((EVENT_RECORDS, len(names))),
+                    "theta": jnp.zeros((EVENT_RECORDS, theta.shape[0])),
+                    "n": zero,
+                },
+            )
+            if P:
+                state["thd"] = theta_dot
         if carry:  # the start: the initial values, then any doses at t0
             th_0, u_0, _ = segment_inputs(t0, state["armed"], state["died"])
             f_0 = rhs(t0, z, th_0, geom) + u_0

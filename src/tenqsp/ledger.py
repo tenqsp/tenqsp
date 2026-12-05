@@ -176,7 +176,7 @@ def build_ledger(
         gone = np.zeros_like(T)
         for te, tg, a in removed:
             if tg == target:
-                gone = gone + np.where(T >= te, a, 0.0)
+                gone = gone + np.where(T >= _after(te), a, 0.0)
         moved[target]["extinction"] = gone
         kinds[target]["extinction"] = "extinction"
     for label in dict.fromkeys(lb for *_, lb in jumps):
@@ -184,7 +184,13 @@ def build_ledger(
             added = np.zeros_like(T)
             for te, tg, a, lb in jumps:
                 if tg == target and lb == label:
-                    added = added + np.where(T >= te, a, 0.0)
+                    added = added + np.where(T >= _after(te), a, 0.0)
             moved[target][label] = added
             kinds[target][label] = "event"
     return Ledger(t=T, initial=initial, amount=amount, moved=moved, rates=rates, kinds=kinds, t0=t0)
+
+
+def _after(te):
+    """An output this close to an event's time (4 units of round-off, the root finder's
+    resolution) reports the state just after it, as the backends do: book it there."""
+    return te - 4 * np.finfo(np.float64).eps * abs(te)
