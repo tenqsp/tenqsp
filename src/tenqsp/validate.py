@@ -43,6 +43,7 @@ from tenqsp.expr import (
     grads_used,
     index_axes,
     is_label,
+    names_used,
     parse,
     shapes_used,
 )
@@ -143,6 +144,7 @@ class _Checker:
             ("transitions", [t.name for t in ir.transitions]),
             ("observable", [o.name for o in ir.observables]),
             ("extinction group", [e.name for e in ir.extinctions]),
+            ("event", [e.name for e in ir.events]),
         ]
         # A model name may match a function name: 'beta' (a burst size) and 'beta(z, ...)' (a
         # shape) are told apart by the call syntax. Only time 't' is reserved.
@@ -1659,6 +1661,156 @@ class _Checker:
                         )
                 taken.setdefault(m, []).append((e.name, here))
 
+    def check_events(self) -> None:
+        if not self.ir.events:
+            return
+        if not (self.ir.fields or self.ir.compartments):
+            self.add(
+                "error",
+                f"event '{self.ir.events[0].name}'",
+                "events change the state, and this model has none (no equation d_t(...)); a "
+                "model given by formulas of t has no events.",
+            )
+            return
+        assigned: dict[str, str] = {}  # parameter -> the first event assigning it
+        for e in self.ir.events:
+            w = f"event '{e.name}'"
+            self.check_event_condition(e.condition, w)
+            if not e.assign:
+                self.add("error", w, "an event needs at least one assignment.")
+            if e.where and len(e.where) != len(e.assign):
+                self.add("error", w, "'where' needs one entry per assignment.")
+                continue
+            seen = set()
+            for i, (target, value) in enumerate(e.assign):
+                here = e.target_where(i)
+                key = (target, here)
+                if key in seen:
+                    self.add("error", w, f"'{target}' is assigned twice in one event.")
+                seen.add(key)
+                what = self.kind.get(target, "time" if target == "t" else None)
+                self.used.add(target)
+                if what == "parameter":
+                    if target in self.vector_over:
+                        self.add(
+                            "error",
+                            w,
+                            f"'{target}' has one value per category; only scalar parameters "
+                            "can be assigned in an event.",
+                        )
+                        continue
+                    assigned.setdefault(target, e.name)
+                elif what not in ("field", "compartment"):
+                    desc = "not declared" if what is None else f"a {what}"
+                    self.add(
+                        "error",
+                        w,
+                        f"'{target}' is {desc}; an event sets compartments, fields, slices of "
+                        "fields and scalar parameters.",
+                    )
+                    continue
+                if here and not self.check_where(target, here, w):
+                    continue
+                d = self.dims(value, w)
+                if d is None:
+                    continue
+                room = set(self.field_axes.get(target, ())) - {a for a, _ in here}
+                extra = sorted(set(d) - room)
+                if extra:
+                    place = "a single value" if not room else f"over {sorted(room)}"
+                    self.add(
+                        "error",
+                        w,
+                        f"'{value}' varies over {extra}, but '{target}' is {place}.",
+                    )
+        self.check_assigned_parameters(assigned)
+
+    def check_event_condition(self, text: str, w: str) -> None:
+        """One true/false value for the whole model; never an equality."""
+        wrapped = f"1 if ({text}) else 0"
+        expr = self.parse(wrapped, w)
+        if expr is None:
+            return
+        cond = expr.args[0][1] if isinstance(expr, sp.Piecewise) else expr
+        if cond in (sp.true, sp.false) or not cond.free_symbols:
+            self.add(
+                "error",
+                w,
+                f"the condition '{text}' never changes (it is always {bool(cond)}), so the "
+                "event could never fire.",
+            )
+            return
+        eqs = [r for r in cond.atoms(sp.Eq, sp.Ne)]
+        if eqs:
+            r = eqs[0]
+            op = "==" if isinstance(r, sp.Eq) else "!="
+            self.add(
+                "error",
+                w,
+                f"'{text}' uses {op}: a solver never lands exactly on a value, so the event "
+                f"would never fire. Use a crossing instead: '{r.lhs} >= {r.rhs}' (for time "
+                f"or a rising value), '{r.lhs} <= {r.rhs}' (a falling value), or a value "
+                "half-way for a count ('X <= 0.5' for 'X == 0').",
+            )
+            return
+        d = self.dims(wrapped, w)
+        if d:
+            self.add(
+                "error",
+                w,
+                f"the condition '{text}' varies over {sorted(d)}: an event needs one true/false "
+                "value for the whole model. Use a total (an integral) or one cell (a slice).",
+            )
+
+    def check_assigned_parameters(self, assigned: dict[str, str]) -> None:
+        """Values computed once, before the run, may not read a parameter that events change:
+        they would keep the value it had at the start."""
+        if not assigned:
+            return
+        ir = self.ir
+        places: list[tuple[str, str]] = []
+        for i in ir.inits:
+            for x in (i.value, i.total, i.shape):
+                if x:
+                    places.append((x, f"the starting value of '{i.target}'"))
+        for d in ir.doses:
+            places += [(a, f"a dose amount into '{d.target}'") for a in d.amounts]
+            if d.shape:
+                places.append((d.shape, f"the shape of a dose into '{d.target}'"))
+        places += [(x.value, f"the lag of '{x.target}'") for x in ir.lags]
+        places += [(x.value, f"the bioavailability of '{x.target}'") for x in ir.bioavailabilities]
+        places += [(f.weights, f"the weights of '{f.name}'") for f in ir.fields if f.weights]
+        places += [(c.volume, f"the volume of '{c.name}'") for c in ir.compartments if c.volume]
+        for text, place in places:
+            for n in sorted(self.names_through(text) & set(assigned)):
+                self.add(
+                    "error",
+                    f"event '{assigned[n]}'",
+                    f"'{n}' is assigned in this event and also used in {place}, which is "
+                    "computed once, before the run. Give the event its own parameter.",
+                )
+
+    def names_through(self, text: str) -> set[str]:
+        """Every name a formula reads, also through definitions."""
+        try:
+            expr = parse(text, self.symbols)
+        except FormulaError:
+            return set()
+        seen: set[str] = set()
+        todo = list(names_used(expr))
+        while todo:
+            n = todo.pop()
+            if n in seen:
+                continue
+            seen.add(n)
+            if self.kind.get(n) == "definition":
+                d = next(x for x in self.ir.definitions if x.name == n)
+                try:
+                    todo += list(names_used(parse(d.expr, self.symbols)))
+                except FormulaError:
+                    continue
+        return seen
+
     def check_floor_feeds(self) -> None:
         """A floored group fed from outside it. Below its threshold the floor hides the group's
         own losses, so a feed too weak to hold it above the threshold fills it up, and it goes
@@ -1765,7 +1917,9 @@ def fed_from_outside(ir: ModelIR) -> dict[str, bool]:
             out[e.name] = True
             continue
         part = {m: dict(e.member_where(i)) for i, m in enumerate(e.group)}
-        out[e.name] = bool(c._feeds_into(part))
+        # an event that sets a member counts as a feed, as a dose does
+        set_by_event = any(t in part for ev in ir.events for t, _ in ev.assign)
+        out[e.name] = set_by_event or bool(c._feeds_into(part))
     return out
 
 
@@ -1796,6 +1950,7 @@ def validate(ir: ModelIR, *, raise_on_error: bool = True) -> Report:
     c.check_arrivals()
     c.check_observables()
     c.check_extinctions()
+    c.check_events()
     c.check_floor_feeds()
     c.check_transfers()
     c.check_usage()

@@ -850,6 +850,60 @@ line 2: extinction P below -1
 threshold must be > 0.
 ```
 
+### when, event, once
+
+**Syntax**
+
+```text
+[event name] [once] when condition:
+    target = formula
+    …
+```
+
+**Meaning** An event: at the moment the condition goes from false to true, each target is
+set to its formula, and the change stays (a conditional `v1 if c else v2` holds only while
+its condition does). It fires at the exact crossing found by the solver, or at the moment a
+dose or another event makes the condition true; never at the start (a condition already
+true then waits until it is false and true again). All formulas read the values just before
+the event; then all targets are set together. Events at the same moment act in the order
+written, each seeing the ones before; an event made true by them fires at the same moment.
+`once`: at most once per run. A target is a compartment, a field (a formula per cell), a
+slice of a field (`B[s=R]`) or a scalar parameter, which then keeps each new value (a
+switch, a counter). The condition is one true/false value for the whole model (states,
+totals, `t`, parameters; `and`, `or`, `not`), never `==` or `!=`. Without a name, an event
+is named by its position (`event3`). A parameter an event sets may not be used in starting
+values, dose amounts, lags, bioavailabilities, weights or volumes (computed once, before
+the run).
+
+**Example**
+
+```tq
+event treat when B > Btreat:
+    C = C + dose
+    doses = doses + 1
+
+event diagnosis once when B > Btreat:
+    tdiag = t
+
+when MPF < 0.2:
+    m = m/2
+```
+
+**Python** `m.when(B > Btreat, {C: C + dose, doses: doses + 1}, name="treat")`;
+`m.when(B > Btreat, {tdiag: "t"}, name="diagnosis", once=True)`
+
+**Errors**
+
+```text
+line 7: when B == 0:
+'B == 0' uses ==: a solver never lands exactly on a value, so the event would never fire. …
+```
+
+```text
+'mu' is assigned in this event and also used in the starting value of 'C', which is computed
+once, before the run. Give the event its own parameter.
+```
+
 ### if, elif, else blocks
 
 **Syntax**

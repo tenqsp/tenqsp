@@ -49,6 +49,7 @@ from .ir import (
     CompartmentSpec,
     DefinitionSpec,
     DoseSpec,
+    EventSpec,
     ExtinctionSpec,
     FieldSpec,
     InitSpec,
@@ -695,6 +696,7 @@ class Model:
         self._observables: list[ObservableSpec] = []
         self._extinctions: list[ExtinctionSpec] = []
         self._transfers: list[TransferSpec] = []
+        self._events: list[EventSpec] = []
 
     def __repr__(self) -> str:
         return f"<tq.Model {self.name!r}: {len(self._fields)} fields, " + (
@@ -1519,6 +1521,90 @@ class Model:
             )
         )
 
+    def when(self, condition, assign, *, name: str | None = None, once: bool = False) -> None:
+        """An event: when ``condition`` goes from false to true, apply ``assign`` (a mapping of
+        targets to values). The change stays, unlike a conditional (``tq.cases``), which holds
+        only while its condition does::
+
+            m.when(B > Btreat, {C: C + dose, doses: doses + 1}, name="treat")
+            m.when(MPF < 0.2, {mass: mass / 2})                  # cell division
+            m.when(B > Btreat, {tdiag: "t"}, name="diagnosis", once=True)
+
+        It fires at the exact crossing found by the solver, or at the instant a dose or another
+        event makes the condition true, but not at the start: a condition already true then
+        waits until it is false and true again. Every value is computed from the state just
+        before the event, then all targets are set together. Events at the same instant apply
+        in the order they were declared, each seeing the ones before; an event made true by
+        them fires at the same instant. ``once=True``: at most once per run.
+
+        A target is a compartment, a field (a formula per cell), a slice of a field
+        (``B.at(s="R")``) or a scalar parameter, which starts at its value and holds each new
+        value until it is assigned again (a counter, a switch). The condition is one true/false
+        value for the whole model (states, totals, integrals, ``t``, parameters; joined with
+        ``&``, ``|``, ``~``), and never an equality (a solver does not land exactly on a value):
+        write ``X <= 0.5``, not ``X == 0``. ``sol.events`` lists the firings; jumps in states
+        are booked in the ledger under the event's name.
+        """
+        try:
+            cond = (
+                condition.text
+                if isinstance(condition, Condition)
+                else (_condition_text(condition)[1:-1])
+            )
+        except TypeError:
+            raise TypeError(
+                f"m.when: the condition must be one comparison, or comparisons joined by and, "
+                f"or, not (e.g. B > Btreat), not {condition!r}."
+            ) from None
+        if not isinstance(assign, Mapping) or not assign:
+            raise TypeError(
+                "m.when: give the assignments as a mapping {target: value, ...}, e.g. "
+                "{C: C + dose}."
+            )
+        targets, values, wheres = [], [], []
+        for target, value in assign.items():
+            if isinstance(target, Slice):
+                f = self._field(target.field, "event target")
+                for ax, lab in target.where:
+                    labels = self._handles[self._axis_name(ax, "slice", "categorical")].labels
+                    if lab not in labels:
+                        raise ValueError(
+                            f"{target!r}: '{lab}' is not a category of '{ax}' ({list(labels)})."
+                        )
+                targets.append(f)
+                wheres.append(target.where)
+            else:
+                if isinstance(target, VectorParam):
+                    raise ValueError(
+                        f"event target '{target.name}': a parameter with one value per "
+                        "category cannot be assigned in an event; only scalar parameters."
+                    )
+                targets.append(
+                    self._name_of(target, "compartment", "field", "parameter", role="event target")
+                )
+                wheres.append(())
+            values.append(_text(value))
+        seen = set()
+        for t, w in zip(targets, wheres, strict=True):
+            if (t, w) in seen:
+                raise ValueError(f"m.when: '{_part_label(t, w)}' is assigned twice in one event.")
+            seen.add((t, w))
+        if name is None:
+            n = len(self._events) + 1
+            while f"event{n}" in self._kind:
+                n += 1
+            name = f"event{n}"
+        self._claim(name, "event")
+        self._events.append(
+            EventSpec(
+                name,
+                cond,
+                tuple(zip(targets, values, strict=True)),
+                tuple(wheres) if any(wheres) else (),
+                _flag(once, "once"),
+            )
+        )
+
     # ---------------------------------------------------------------- IR, checks, summary
     def to_ir(self) -> ModelIR:
         """The complete model description (plain data; see ``tenqsp.ir``)."""
@@ -1540,6 +1626,7 @@ class Model:
             observables=tuple(self._observables),
             extinctions=tuple(self._extinctions),
             transfers=tuple(self._transfers),
+            events=tuple(self._events),
         )
 
     def to_text(self) -> str:
@@ -1616,6 +1703,8 @@ class Model:
             m._claim(o.name, "observable")
         for e in ir.extinctions:
             m._claim(e.name, "extinction group")
+        for e in ir.events:
+            m._claim(e.name, "event")
         m._terms = list(ir.terms)
         m._boundaries = list(ir.boundaries)
         m._inits = list(ir.inits)
@@ -1625,6 +1714,7 @@ class Model:
         m._observables = list(ir.observables)
         m._extinctions = list(ir.extinctions)
         m._transfers = list(ir.transfers)
+        m._events = list(ir.events)
         return m
 
     def validate(self, *, raise_on_error: bool = True) -> Report:

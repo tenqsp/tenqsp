@@ -14,7 +14,7 @@ while its condition does.
 model on_demand
 param mu=0.8, K=1e10, kmax=3, EC50=1, ke=0.25
 param Bimm=1e7, Btreat=1e8, dose=5
-param kimm=0, doses=0
+param kimm=0, doses=0, tdiag=0
 
 d_t(B) = mu*B*(1 - B/K) - kmax*C/(EC50 + C)*B - kimm*B
 d_t(C) = -ke*C
@@ -58,10 +58,11 @@ counters), 19 repeating and 15 one-shot (all by conditions that never come back)
    rounds at one instant is an error ("events trigger each other endlessly: a, b, a, …").
    Then extinction groups are settled (ADR 0005 decision 24) and conditionals re-aimed.
 8. **Targets:** a compartment, a field (a formula per cell, e.g. `I = I/2`), a slice of a
-   field (`B[s=R] = 0`, as in extinction groups), a scalar parameter, or a new name that only
-   events set (`tdiag` above: declared by its first assignment, starts at NaN until set; the
-   validator asks for a `param` if it is read before an event can set it). Not definitions,
-   observables, `t`, or axis-valued parameters. A target appears once per event.
+   field (`B[s=R] = 0`, as in extinction groups), or a scalar parameter. Not definitions,
+   observables, `t`, or parameters with one value per category. A target appears once per
+   event. A parameter set only by events is declared as any other (`param tdiag=0`).
+   *(Revised while building E1: the draft let an event declare a new name, NaN until set;
+   that needed NaN parameter values everywhere a parameter is read. Declaring it is one line.)*
 9. **A parameter assigned in an event** starts at its declared (or estimated) value and holds
    each new value until it is assigned again. Outputs that read it (`sol["doses"]`,
    observables) use the value in force at each output time.
@@ -98,7 +99,8 @@ counters), 19 repeating and 15 one-shot (all by conditions that never come back)
   tests).
 - **IR 0.13**: `EventSpec(name, condition: str, assign: tuple[tuple[str, str], ...],
   where: tuple = (), once: bool = False)`, `ModelIR.events`. 0.1–0.12 files load (empty
-  tuple). Unnamed events get `event1`, `event2`, … in written order.
+  tuple). An unnamed event is named by its position among the events (`event3`, the
+  third), so the writer leaves such names out and the text reads back the same.
 - **Builder**: `m.when(condition, {target: value, ...}, name=None, once=False)`. `if` cannot
   be used in Python (a keyword; a symbolic comparison cannot defer Python's `if`).
 - **Writer, canonical, LaTeX, explain**: the block is written back as typed; canonical

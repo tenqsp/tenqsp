@@ -107,6 +107,10 @@ def build(ir: ModelIR) -> CompiledModel:
     cells, number of doses; ``ModelIR.structure_hash``) share one build whatever their
     parameter values and dose times, so a value change never recompiles, even
     across model objects (e.g. ``tq.load`` of one file with different ``params=``)."""
+    if ir.events:  # TODO(events E2): solved by the scipy and JAX backends
+        raise NotImplementedError(
+            "This TenQSP reads events but does not solve them yet (in development)."
+        )
     key = ir.structure_hash()
     base = _BUILDS.get(key)
     if base is None:
