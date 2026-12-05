@@ -80,9 +80,11 @@ print(sol["doses"][-1], round(sol["tdiag"][-1], 2))   # 2.0 11.56
 
 - **All formulas read the values just before the event**; then all targets are set
   together (`X = Y` and `Y = X` in one event swap them).
-- **Events at the same moment act in the order written**, each seeing the results of the
-  ones before it. An event made true by them fires at the same moment; more than 100 such
-  rounds is an error ("events trigger each other endlessly").
+- **Every event whose condition became true at that moment fires**, in the order written,
+  each seeing the results of the ones before it, also when one before it makes its
+  condition false again (a redose at a trough does not cancel a `once` event on the same
+  trough). An event made true by them fires at the same moment; more than 100 such rounds
+  is an error ("events trigger each other endlessly").
 - **A target** is a compartment, a field (a formula per cell, `I = I/2`), a slice of a field
   (`B[s=R] = 0`), or a scalar parameter. A parameter that an event sets keeps each new value
   until it is set again (a switch, a counter, the time something happened), and it is
@@ -125,6 +127,12 @@ when tot > 10:
   each time.
 - The [ledger](simulation.md) books what each event adds to or removes from a state under
   `"event <name>"`, so the balances still close.
+- A simulator's outputs (`sim.function`, `sim.batch`) do not yet follow parameters that
+  events change: an output that reads one is refused, with the reason. States and outputs
+  of states are fine; `solve` returns the parameters themselves.
+
+[Tutorial 13](../tutorials/13_events.ipynb) works through dosing at a trough, a switch that
+stays on, and cell division, each against a closed form.
 
 ## Backends and derivatives
 

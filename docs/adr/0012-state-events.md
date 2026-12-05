@@ -38,9 +38,12 @@ Option 3, with these rules (the design note has the full list).
    moment a dose or another event makes it true. Never at the start (the condition's value
    after the doses at t0 is where it begins; SBML's `initialValue="true"`). `once`: at most
    once per run.
-3. **Order.** All formulas of one event read the values before it; events at one moment act
-   in written order, each seeing the ones before; conditions are checked again after each
-   event and an event made true fires at the same moment (more than 100 rounds: an error).
+3. **Order.** All formulas of one event read the values before it; every event whose
+   condition became true at one moment fires, in written order, each seeing the ones
+   before, even if an earlier one makes its condition false again (SBML's persistent
+   triggers: a redose at a trough must not cancel a `once` event on the same trough);
+   conditions are then checked again and an event made true fires at the same moment (more
+   than 100 rounds: an error).
    Then extinction groups are settled and conditionals aimed again.
 4. **Targets.** A compartment, a field, a slice of a field, or a scalar parameter. A
    parameter set by events is declared (`param doses=0`). It may not appear in anything

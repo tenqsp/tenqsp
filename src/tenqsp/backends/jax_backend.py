@@ -747,10 +747,11 @@ def _program(
                 z, th, was, may, pin_on, erec, fires, rnd, _ = c
                 sd, v, pin_on = atom_sides(t, z, th, pin, pin_on)
                 truth = cm.event_truth_jax(sd)
+                due = truth & ~was & may  # all found at the round's start fire, in order
+                was = truth
                 now = jnp.bool_(False)
                 for k in range(NE):
-                    fire = truth[k] & ~was[k] & may[k]
-                    was = was.at[k].set(fire | truth[k])
+                    fire = due[k]
                     y_new, th_new = cm._event_jump_impl(k, t, z[:n], th, geom)
                     added = jax.ops.segment_sum(
                         (y_new - z[:n]) * measure, jnp.asarray(state_name), len(names)
@@ -769,10 +770,11 @@ def _program(
                     fires = fires.at[jnp.minimum(rnd, MAX_ROUNDS - 1), k].set(fire)
                     v_new = atom_values(t, z, th)
                     pin_on = pin_on & ~(fire & (v_new != v))  # moved by the jump
-                    sd, v, pin_on = atom_sides(t, z, th, pin, pin_on)
-                    truth = cm.event_truth_jax(sd)
-                    was = jnp.where(fire, was & truth, was)  # conditions the jump made false
+                    v = jnp.where(fire, v_new, v)
                     now = now | fire
+                # a condition the round made false has fallen; one it made true fires next
+                sd, _, pin_on = atom_sides(t, z, th, pin, pin_on)
+                was = jnp.where(now, was & cm.event_truth_jax(sd), was)
                 return z, th, was, may, pin_on, erec, fires, rnd + 1, now
 
             def cond(c):

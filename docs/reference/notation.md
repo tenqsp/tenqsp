@@ -865,8 +865,9 @@ set to its formula, and the change stays (a conditional `v1 if c else v2` holds 
 its condition does). It fires at the exact crossing found by the solver, or at the moment a
 dose or another event makes the condition true; never at the start (a condition already
 true then waits until it is false and true again). All formulas read the values just before
-the event; then all targets are set together. Events at the same moment act in the order
-written, each seeing the ones before; an event made true by them fires at the same moment.
+the event; then all targets are set together. Every event whose condition became true at
+that moment fires, in the order written, each seeing the ones before (also when one before
+it makes its condition false again); an event made true by them fires at the same moment.
 `once`: at most once per run. A target is a compartment, a field (a formula per cell), a
 slice of a field (`B[s=R]`) or a scalar parameter, which then keeps each new value (a
 switch, a counter). The condition is one true/false value for the whole model (states,

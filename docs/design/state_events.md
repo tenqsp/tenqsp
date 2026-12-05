@@ -51,8 +51,11 @@ counters), 19 repeating and 15 one-shot (all by conditions that never come back)
 
 5. Within one event, every right-hand side uses the values just before the event; then all
    targets are set together (`X = Y`, `Y = X` swaps).
-6. Events firing at the same instant apply in the order they are written; each sees the
-   results of the ones before it.
+6. Every event whose condition became true at an instant fires, in the order written; each
+   sees the results of the ones before it, and fires even if one before it made its
+   condition false again (SBML's persistent triggers). *(Revised after E4: the first build
+   let an earlier event cancel a later one by making its condition false, so a redose at a
+   trough cancelled a `once` event on the same trough.)*
 7. **Cascades.** After the events of an instant are applied, conditions are evaluated again;
    an event made true by them fires at the same instant (SBML does the same). More than 100
    rounds at one instant is an error ("events trigger each other endlessly: a, b, a, …").

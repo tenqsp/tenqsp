@@ -327,7 +327,8 @@ def test_a_parameter_set_by_an_event_moves_a_condition_on_time():
 
 def test_an_event_can_push_a_group_below_its_threshold():
     s = solve(WITH_EXTINCTION)
-    assert s.events == [(3.0, "event1")] and s.extinctions == [(3.0, "extinct_B")]
+    assert [nm for _, nm in s.events] == ["event1"] and s.events[0][0] == pytest.approx(3.0)
+    assert [(pytest.approx(3.0), "extinct_B")] == s.extinctions
     assert s["B"][3] == 0.0
 
 
@@ -347,11 +348,37 @@ def test_outputs_and_the_on_demand_example():
     assert "doses" in s.to_xarray()
 
 
+REDOSE = """
+model redose
+param CL=2, V=20, D=100, Cmin=1, n=0, tfirst=0
+d_t(A) = -CL/V*A
+A(0) = 100
+event redose when A/V < Cmin:
+    A = A + D
+    n = n + 1
+event trough once when A/V < Cmin:
+    tfirst = t
+"""
+
+
+def test_events_due_at_one_moment_all_fire():
+    """redose lifts A/V above Cmin at once; trough, due at the same moment, still fires (as
+    SBML's persistent triggers). Redosing at the trough: every ln((Cmin + D/V)/Cmin)/k."""
+    s = solve(REDOSE, (0, 100))
+    k = 0.1
+    first = np.log(5) / k
+    times = [t for t, nm in s.events if nm == "redose"]
+    np.testing.assert_allclose(times[0], first, rtol=1e-8)
+    np.testing.assert_allclose(np.diff(times), np.log(6) / k, rtol=1e-8)
+    assert s.events[1] == (times[0], "trough") and s["tfirst"][-1] == times[0]
+    assert s["n"][-1] == len(times)
+
+
 # --------------------------------------------------------------------------- JAX (step E3)
 SAME_ON_BOTH = [
     (DIVISION, (0, 10)), (TIMER, (0, 10)), (ORDER, (0, 10)), (DOSE_TRIGGER, (0, 10)),
     (FIELD_SLICE, (0, 3)), (TIME_SWITCH, (0, 10)), (WITH_EXTINCTION, (0, 10)),
-    (ON_DEMAND, (0, 72)),
+    (ON_DEMAND, (0, 72)), (REDOSE, (0, 100)),
 ]  # fmt: skip
 
 
@@ -478,3 +505,12 @@ def test_the_native_backend_refuses_events():
     from tenqsp.backends.native.program import unsupported
 
     assert "events" in unsupported(tq.Model.from_text(ON_DEMAND).compile(), "forward")
+
+
+def test_simulator_outputs_that_read_event_parameters_are_refused():
+    text = REDOSE + "observable doses = n\nobservable C = A/V\n"
+    sim = tq.Model.from_text(text).simulator(outputs=["doses"])
+    with pytest.raises(NotImplementedError, match="Output 'doses' reads 'n', set by events"):
+        sim.function(tq.Scenario(times=[10.0, 40.0]), wrt=["CL"])
+    ok = tq.Model.from_text(text).simulator(outputs=["C"])  # states only: fine
+    ok.function(tq.Scenario(times=[10.0, 40.0]), wrt=["CL"])

@@ -398,16 +398,20 @@ def solve(
         return sorted({k for e, ok in zip(events_, may_fire, strict=True) if ok for k in e.atoms})
 
     def settle_events(t, y) -> bool:
-        """Fire every event whose condition went from false to true, in written order, each
-        seeing the ones before; repeat while one fires (a cascade)."""
+        """Fire every event whose condition went from false to true: all those found at the
+        start of a round fire, in written order, each seeing the ones before (one that an
+        earlier one makes false again still fires, as SBML's persistent triggers); then
+        again while one fires (a cascade)."""
         any_fired = False
         for _ in range(MAX_ROUNDS):
             sd, v = event_sides(t, y)
             truth = cm.event_truth(sd)
+            due = [truth[k] and not was_true[k] and may_fire[k] for k in range(len(events_))]
+            for k in range(len(events_)):
+                was_true[k] = truth[k]
             fired_now = False
             for k, e in enumerate(events_):
-                if not (truth[k] and not was_true[k] and may_fire[k]):
-                    was_true[k] = truth[k]
+                if not due[k]:
                     continue
                 before = y[:n].copy()
                 y_new, th_new = cm.event_jump(k, t, before, th)
@@ -420,16 +424,18 @@ def solve(
                         jumps.append((t, target, added, f"event {e.name}"))
                 fired.append((t, e.name))
                 stats["events"] += 1
-                was_true[k] = True
                 if e.once:
                     may_fire[k] = False
                 fired_now = any_fired = True
                 v_new = cm.event_values(t, y[:n], th)
                 for j in [j for j in pins if v_new[j] != v[j]]:  # moved by the jump
                     del pins[j]
+                v = v_new
+            if fired_now:  # a condition the round made false has fallen; one it made true
+                # (was false) fires in the next round
                 sd, v = event_sides(t, y)
                 truth = cm.event_truth(sd)
-                for j, holds in enumerate(truth):  # a condition the jump made false fell
+                for j, holds in enumerate(truth):
                     was_true[j] = was_true[j] and holds
             if not fired_now:
                 if any_fired and cm.assigned_params:
