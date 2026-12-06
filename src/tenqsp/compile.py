@@ -393,6 +393,7 @@ class CompiledModel:
         self._doses = jax.jit(self._dose_impl)
         self._event_shapes: dict = {}  # shapes of a regimen's doses into fields, parsed
         self._arrival = jax.jit(self._arrival_impl)
+        self._rates = jax.jit(self._rates_impl)
         self._measure = jax.jit(self._measure_impl)
         self._obs = jax.jit(self._obs_impl)
         self._ledger = jax.jit(self._ledger_impl)
@@ -463,6 +464,9 @@ class CompiledModel:
             note(e, f"the lag of '{target}'")
         for _, e, target in self.bioavailability_exprs:
             note(e, f"the bioavailability of '{target}'")
+        for kind, key, e in self.rate_exprs:
+            note(e, f"the duration of a dose line ({key})" if kind == "over"
+                 else f"the infusion {kind} of '{key}'")  # fmt: skip
         for a, _ in self.switch_roots:
             note(a, f"the condition on time '{a}' (its switch times are solved for in advance)")
         self._lazy["read_once"] = found
@@ -543,6 +547,95 @@ class CompiledModel:
                     )
         return lag, frac
 
+    def rate_index(self, kind: str, key: str) -> int | None:
+        """The place of a model-set infusion duration or rate in ``rate_values``: kind
+        "duration" or "rate" with the place's name, or "over" with a dose line's formula."""
+        for j, (k, name, _) in enumerate(self.rate_exprs):
+            if k == kind and name == key:
+                return j
+        return None
+
+    def rate_values(self, theta=None) -> np.ndarray:
+        """The model-set infusion durations and rates (``rate_exprs``) at ``theta``. Raises
+        ValueError for one that is not a finite number > 0."""
+        if not self.rate_exprs:
+            return np.zeros(0)
+        v = np.asarray(self._rates(self._th(theta), self.geom), dtype=np.float64)
+        for (kind, key, _), x in zip(self.rate_exprs, v, strict=True):
+            if not (np.isfinite(x) and x > 0):
+                what = (
+                    f"The duration of the infusions into a dose line ({key})"
+                    if kind == "over"
+                    else f"The infusion {kind} of '{key}'"
+                )
+                raise ValueError(f"{what} is {x:g}; it must be a finite number > 0.")
+        return v
+
+    def infusion_numbers(self, f, values=None) -> tuple[float, float, int]:
+        """``(duration, rate, formula)`` of a regimen's infusion: as given, or, for one whose
+        duration or rate the model sets (``duration="model"``, ``rate="model"``), from
+        ``values`` (``rate_values``), with the place of its formula (-1: none)."""
+        if getattr(f, "model", None) is None:
+            return f.duration, f.rate, -1
+        kind, key = ("over", f.formula) if f.formula is not None else (f.model, f.target)
+        j = self.rate_index(kind, key)
+        if j is None:
+            if f.formula is not None:
+                raise ValueError(
+                    f"An infusion into '{f.target}' takes its duration from the formula "
+                    f"'{f.formula}', which is not a duration of the model's doses."
+                )
+            word = "duration" if f.model == "duration" else "rate"
+            method = "infusion_duration" if f.model == "duration" else "infusion_rate"
+            raise ValueError(
+                f"tq.infusion(..., {word}='model') into '{f.target}': the model sets no "
+                f"{word} there. Add one to the model ('{word} {f.target} = …' in its text, or "
+                f"m.{method}(...)), or give the infusion's {word} as a number."
+            )
+        if values is None:
+            raise ValueError("infusion_numbers needs the model's rate_values.")
+        v = float(values[j])
+        if f.model == "duration":
+            return v, f.total / v, j
+        return f.total / v, v, j
+
+    def model_regimen(self, theta=None):
+        """The model's own doses as a regimen, amounts at ``theta`` (used when the model's
+        doses include an infusion, a dose at steady state or a reset: ``doses_as_regimen``).
+        Into a field with free axes only an amount with a shape can be given so."""
+        from tenqsp.regimen import Bolus, Infusion, Regimen, Reset
+
+        th = self._th(theta)
+        amounts = np.asarray(self.dose_amounts(th), dtype=np.float64)
+        events: list = [Reset(float(t)) for r in self.ir.resets for t in r.times]
+        k = part = 0
+        for d in self.ir.doses:
+            for i, t in enumerate(d.times):
+                target, where, free, _, shape, cells = self.dose_parts[part]
+                part += 1
+                total = float(np.sum(amounts[k : k + len(cells)]))
+                k += len(cells)
+                if free and shape is None:
+                    raise ValueError(
+                        f"A dose into the field '{target}' given as a density: in a model whose "
+                        "doses include an infusion, a dose at steady state or a reset, a dose "
+                        "into a field is an amount with a shape."
+                    )
+                ss = (d.steady, d.interval) if (d.steady is not None and i == 0) else ()
+                if d.duration is None:
+                    events.append(Bolus(target, float(t), total, tuple(where), d.shape, *ss))
+                    continue
+                number = _plain_number(d.duration)
+                if number is not None:
+                    events.append(Infusion(target, float(t), number, total / number,
+                                           tuple(where), None, *ss))  # fmt: skip
+                else:
+                    events.append(Infusion(
+                        target, float(t), None, None, tuple(where), None, *(ss or (None, None)),
+                        model="duration", total=total, formula=d.duration,
+                    ))  # fmt: skip
+        return Regimen(events)
+
     def observables(self, t, y, theta=None) -> dict[str, object]:
         return self._obs(_time(t), jnp.asarray(y), self._th(theta), self.geom)
 
@@ -615,6 +708,7 @@ class CompiledModel:
             "initial state": self._y0._cache_size(),
             "dose amounts": self._doses._cache_size(),
             "dose lags and bioavailabilities": self._arrival._cache_size(),
+            "infusion durations and rates": self._rates._cache_size(),
             "measure": self._measure._cache_size(),
             "observables": self._obs._cache_size(),
             "ledger": self._ledger._cache_size(),
@@ -957,6 +1051,29 @@ class CompiledModel:
                 e = plan.parse(x.value)
                 self._require_no_state(e, f"{what} of '{x.target}'")
                 out.append((self.layout.slices[x.target], e, x.target))
+        # durations and rates of infusions set by the model (NONMEM's RATE -2, -1): one
+        # formula of parameters each, read once per run, as (kind, key, formula); kind
+        # "duration" or "rate" (key: the place), or "over" (key: the formula's text, a
+        # model's dose line `: 100 over D1`)
+        self.rate_exprs: list[tuple[str, str, sp.Expr]] = []
+        for specs, kind in ((ir.durations, "duration"), (ir.rates, "rate")):
+            for x in specs:
+                e = plan.parse(x.value)
+                self._require_no_state(e, f"infusion {kind} of '{x.target}'")
+                self.rate_exprs.append((kind, x.target, e))
+        for d in ir.doses:
+            if d.duration is None or _plain_number(d.duration) is not None:
+                continue
+            if self.rate_index("over", d.duration) is None:
+                e = plan.parse(d.duration)
+                self._require_no_state(e, f"infusion duration into '{d.target}'")
+                self.rate_exprs.append(("over", d.duration, e))
+        # 1: the formula is a duration, 2: a rate
+        self.rate_kinds = np.array([2 if k == "rate" else 1 for k, _, _ in self.rate_exprs],
+                                   dtype=np.int64)  # fmt: skip
+        self.doses_as_regimen = bool(ir.resets) or any(
+            d.duration is not None or d.steady is not None for d in ir.doses
+        )
         self.observable_exprs = {o.name: plan.parse(o.expr) for o in ir.observables}
         self.observable_where = {o.name: o.where for o in ir.observables}
 
@@ -2234,6 +2351,16 @@ class CompiledModel:
             frac = frac.at[sl].set(jnp.ravel(jnp.broadcast_to(v, self.layout.shapes[target])))
         return lag, frac
 
+    def _rates_impl(self, theta, geom):
+        """The model-set infusion durations and rates (``rate_exprs``), one number each."""
+        if not self.rate_exprs:
+            return jnp.zeros(0)
+        ev, _ = self._evaluator(0.0, jnp.zeros(self.layout.size), theta, geom)
+        return jnp.stack([
+            jnp.reshape(self._on(ev.expr(e), (), f"an infusion {kind}"), ())
+            for kind, _, e in self.rate_exprs
+        ])  # fmt: skip
+
     def _obs_impl(self, t, y, theta, geom):
         ev, _ = self._evaluator(t, y, theta, geom, floor=False)
         out = {}
@@ -2351,3 +2478,12 @@ def _sorted_pattern(rows, cols, shape) -> dict[str, np.ndarray]:
 
 def _time(t):
     return jnp.asarray(t, dtype=jnp.float64)
+
+
+def _plain_number(text: str) -> float | None:
+    """``text`` as a number if it is one (``2``, ``0.5``, ``1e-3``), else None (a formula)."""
+    try:
+        v = float(text)
+    except (TypeError, ValueError):
+        return None
+    return v if np.isfinite(v) else None

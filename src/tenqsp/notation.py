@@ -615,6 +615,7 @@ class _Reader:
             ("boundary", self.boundary),
             ("init", self.init),
             ("dose", self.dose),
+            ("reset", self.reset),
             ("arrival", self.arrival),
             ("observable", self.observable),
             ("extinction", self.extinction),
@@ -696,8 +697,10 @@ class _Reader:
             return word
         if word in ("field", "transitions", "extinction"):
             return word
-        if re.match(rf"(lag|bioavailability)\s+{_NAME}", t):  # not `lag = …`, a formula
+        if re.match(rf"(lag|bioavailability|duration|rate)\s+{_NAME}", t):  # not `lag = …`
             return "arrival"
+        if re.match(r"reset\s+at\b", t):  # not `reset = …`, a formula
+            return "reset"
         if word in ("inflow", "outflow", "dirichlet", "robin", "zero_flux"):
             return "boundary"
         if _AT_START.match(t):
@@ -743,8 +746,9 @@ class _Reader:
             self.problem(
                 st,
                 "cannot read this statement. A statement starts with a keyword (model, axis, "
-                "param, field, compartment, flux, transitions, inflow, outflow, dose, lag, "
-                "bioavailability, observable, extinction, when, …), or is an equation "
+                "param, field, compartment, flux, transitions, inflow, outflow, dose, reset, "
+                "lag, bioavailability, duration, rate, observable, extinction, when, …), or is "
+                "an equation "
                 "d_t(X) = …, a value at time 0 X(0) = …, or a named formula name = ….",
             )
 
@@ -1729,6 +1733,15 @@ class _Reader:
             )
         target_text, times_text, amounts_text = m.groups()
         target, where = self.end(target_text)
+        # an infusion (`: 100 over 2`) and a first dose at steady state (`: 100 steady`,
+        # `: 100 steady add`)
+        tail = re.fullmatch(
+            r"(.+?)(?:\s+over\s+(.+?))?(?:\s+steady(?:\s+(add))?)?", amounts_text.strip()
+        )
+        amounts_text, over_text = tail.group(1), tail.group(2)
+        is_steady = re.search(r"\ssteady(\s+add)?$", tail.group(0))
+        steady = ("add" if tail.group(3) else True) if is_steady else None
+        step = None
         hint = (
             "Dose times are fixed when the model is read; a dose amount may be a formula of "
             f"parameters. For a delay to be estimated, give a lag time: 'lag {target} = tlag' "
@@ -1754,6 +1767,16 @@ class _Reader:
                 f"{len(times)} dose time(s) but {len(texts)} amounts: give one amount for "
                 "all, or one per time."
             )
+        extra = {}
+        if steady is not None:
+            if step is None:
+                raise _Problem(
+                    "a dose at steady state repeats every dosing interval: write it as 'dose "
+                    f"{target} at t=0 to 144 every 12: 100 steady'."
+                )
+            extra["steady"] = (steady, step)
+        if over_text is not None:
+            extra["duration"] = self.lift(over_text)
         axes = next((f.axes for f in self.m._fields if f.name == target), ())
         free = [a for a in axes if a not in dict(where)]
         cats = [
@@ -1771,6 +1794,7 @@ class _Reader:
                 self.handle(target, where),
                 times=times,
                 amounts=amounts if len(amounts) > 1 else amounts[0],
+                **extra,
             )
         else:  # into a field, as an initial value: amount*shape, or a density
             amounts, shapes, densities = [], set(), []
@@ -1803,18 +1827,22 @@ class _Reader:
                     times=times,
                     amounts=amounts if len(amounts) > 1 else amounts[0],
                     shape=shapes.pop(),
+                    **extra,
                 )
             else:
                 self.m.dose(
                     self.handle(target, where),
                     times=times,
                     density=densities if len(densities) > 1 else densities[0],
+                    **extra,
                 )
         self.where_lines.setdefault(("dose into", target), st)
 
     def arrival(self, st: _Statement) -> None:
         m = re.fullmatch(
-            rf"(lag|bioavailability)\s+({_NAME}(?:\s*\[[^\]]*\])?)\s*=\s*(.+)", st.text, re.S
+            rf"(lag|bioavailability|duration|rate)\s+({_NAME}(?:\s*\[[^\]]*\])?)\s*=\s*(.+)",
+            st.text,
+            re.S,
         )
         if not m:
             word = st.text.split()[0]
@@ -1825,8 +1853,17 @@ class _Reader:
         word, target, value = m.groups()
         if "[" in target:
             raise _Problem(f"a {word} applies to a whole place; write its name only.")
-        getattr(self.m, word)(self.m[target], self.lift(value.strip()))
+        method = {"duration": "infusion_duration", "rate": "infusion_rate"}.get(word, word)
+        getattr(self.m, method)(self.m[target], self.lift(value.strip()))
         self.where_lines[(word, target)] = st
+
+    def reset(self, st: _Statement) -> None:
+        m = re.fullmatch(r"reset\s+at\s+t\s*=\s*(.+)", st.text)
+        if not m:
+            raise _Problem("write a reset as 'reset at t=48' (or 'reset at t=48, 96').")
+        hint = "Reset times are numbers."
+        times = [_number(x, "reset time", hint) for x in _split_top(m.group(1))]
+        self.m.reset(times=times)
 
     def observable(self, st: _Statement) -> None:
         m = re.fullmatch(rf"observable\s+({_NAME})\s*=\s*(.+)", st.text, re.S)

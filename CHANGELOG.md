@@ -6,6 +6,22 @@ versioning; `0.x` releases may change the API.
 ## [Unreleased]
 
 ### Added
+- **Infusions whose duration or rate the model sets** (NONMEM's RATE -2 and -1):
+  `duration centr = D1` and `rate centr = R1` in a model (`m.infusion_duration`,
+  `m.infusion_rate`), asked for by `tq.infusion("centr", amount=100, duration="model")` or
+  `rate="model"`; the amount is kept and the infusion's end moves with the parameter, with
+  forward and reverse derivatives. Also at steady state (the interval must cover the
+  duration the model gives). `regimen_from_table` reads RATE -1 and -2. The native backend
+  and stacked batches refuse them with the reason.
+  [Doses and regimens](https://tenqsp.github.io/tenqsp/guide/doses/#infusions-whose-duration-or-rate-the-model-sets).
+- **Infusions, steady-state doses and resets in model files**: `dose centr at t=0 to 72
+  every 12: 100 over 2` (the duration may be a formula of parameters, `over D1`, with
+  derivatives), `dose depot at t=0 to 144 every 12: 100 steady` (or `steady add`) and
+  `reset at t=48`; `m.dose(..., duration=, steady=)` and `m.reset(times=)` in Python.
+  `m.to_text()` writes them back. Such a model runs its doses as a regimen, amounts at the
+  run's values (a parameter that sets one of those amounts cannot be in `wrt`). The model
+  description is now version 0.14 (older files still read).
+  [Doses and regimens](https://tenqsp.github.io/tenqsp/guide/doses/#infusions-in-the-model-file).
 - **Steady-state doses and resets.** `steady=True` on a repeated dose (`tq.bolus`,
   `tq.infusion`; NONMEM's SS=1) starts it at steady state, the state replaced by the
   periodic steady state just before a dose; `steady="add"` (SS=2) adds that steady state to

@@ -340,7 +340,9 @@ def to_latex(ir: ModelIR) -> str:
             continue
         if s.startswith("d_t("):
             last = re.match(r"d_t\((\w+)", s).group(1)
-        if re.match(r"(lag|bioavailability)\s+\w+\s*=", s):
+        if re.match(r"(lag|bioavailability|duration|rate)\s+\w+\s*=", s) or re.match(
+            r"reset\s+at\b", s
+        ):
             continue  # about the doses, which latex leaves out
         if formulas and word == "observable":  # a model given by formulas: its outputs
             lhs, rhs = _split(s[len("observable") :].strip())

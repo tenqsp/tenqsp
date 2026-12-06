@@ -185,6 +185,8 @@ def replay(
         a["sw_capacity"],
         a.get("y_start"),
         before=a.get("before"),
+        i_formula=a.get("i_formula"),
+        i_share=a.get("i_share"),
     )
     return ys[: rec.run.t_out.size]
 
@@ -243,6 +245,8 @@ def _replay_program(cm: CompiledModel, model_doses: bool):
         ser_idx=None,
         ser_kind=None,
         ser_line=None,
+        i_formula=None,
+        i_share=None,
     ):
         measure = cm._measure_impl(theta, geom)
         if model_doses:  # as the program: the model's doses are formulas of theta
@@ -250,8 +254,9 @@ def _replay_program(cm: CompiledModel, model_doses: bool):
             b_amount = jnp.zeros(b_time.shape[0]).at[: amounts.shape[0]].set(amounts)
         # as they arrive (m.lag, m.bioavailability): the lag moves the boundaries below
         b_time, i_start, i_stop, rise, i_rise, _ = jb.arrive(
-            cm, theta, geom, measure, b_time, b_index, b_amount, i_start, i_stop, i_index, i_rate
-        )
+            cm, theta, geom, measure, b_time, b_index, b_amount, i_start, i_stop, i_index, i_rate,
+            i_formula, i_share,
+        )  # fmt: skip
 
         def apply_doses(z, at):
             return z.at[b_index].add(jnp.where(b_time == at, rise, 0.0))

@@ -691,9 +691,12 @@ dose X at t=start to end every interval: amount
 dose F[axis=label, …] at t=…: amount
 dose F at t=…: amount*shape
 dose F at t=…: density(formula)
+dose X at t=…: amount over duration
+dose X at t=start to end every interval: amount steady
+dose X at t=start to end every interval: amount steady add
 ```
 
-**Meaning** Bolus doses written in the model: its default regimen. A regimen given at
+**Meaning** Doses written in the model: its default regimen. A regimen given at
 simulation replaces these, never adds to them. Times are numbers ≥ 0; amounts are formulas
 (a parameter such as `D0` is fine), one for all times or one per time. `start to end every
 interval` is a regimen like NONMEM's II/ADDL; the last dose falls on `end`, so the span must
@@ -704,8 +707,20 @@ be a whole number of intervals. Several `dose` lines add up.
 - Into a field over **continuous** axes (categorical axes fixed by a slice): an amount times a
   shape, as for a [value at time 0](#value-at-time-0); or `density(…)`, a density added
   to the field. A bare number is refused: say where it goes.
+- `over` *duration*: each dose is an **infusion** of its amount over *duration* (a number,
+  or a formula of parameters read once per run; its end then moves with the parameters,
+  with derivatives), into a compartment or one element of a field.
+- `steady` (NONMEM's SS=1): the first dose is given **at steady state**, the state replaced
+  by the steady state the dose reaches when given every *interval* forever; `steady add`
+  (SS=2) adds that steady state to the state there. Only with `start to end every
+  interval` (`t=0 to 0 every 12` is one dose at steady state).
 
-See [Doses written in the model](../guide/doses.md#doses-written-in-the-model).
+A model whose doses include an infusion, a dose at steady state or a [reset](#reset) runs
+them as a regimen: their amounts are read at the run's parameter values, so in
+`sim.function` a parameter that sets one of those amounts cannot be in `wrt`, and a dose
+into a field must then be an amount with a shape (not a density). See
+[Doses written in the model](../guide/doses.md#doses-written-in-the-model) and
+[Steady-state doses and resets](../guide/doses.md#steady-state-doses-and-resets).
 
 **Example**
 
@@ -716,13 +731,19 @@ dose depot at t=0 to 144 every 24: 100
 dose C[organ=gut, sub=vascular] at t=0: 100
 dose G at t=0, 12: 100*point(g, at=0)
 dose B at t=0: density(1e6*exp(-z))
+dose centr at t=0 to 72 every 12: 100 over 2
+dose centr at t=0: 100 over D1
+dose depot at t=0 to 144 every 12: 100 steady
+dose depot at t=0 to 144 every 12: 100 steady add
 ```
 
 **Python** `m.dose(P, times=[0, 24], amounts=1e8)`; `amounts=[1e8, 5e7]`; the regimen's
 times written out, `times=[0, 24, 48, 72, 96, 120, 144]`;
 `m.dose(C.at(organ="gut", sub="vascular"), times=[0], amounts=100)`;
 `m.dose(G, times=[0, 12], amounts=100, shape=tq.point(g, at=0))`;
-`m.dose(B, times=[0], density=1e6*tq.exp(-z))`
+`m.dose(B, times=[0], density=1e6*tq.exp(-z))`; `m.dose(centr, times=[0], amounts=100,
+duration="D1")`; `m.dose(depot, times=[0, 12, …], amounts=100, steady=True)` (or
+`steady="add"`; with one time, `steady=(True, 12)`)
 
 **Errors**
 
@@ -736,6 +757,32 @@ a dose into B goes into one category of s: name it, e.g. dose B[s=S] at …
 the doses of one line share one shape (or are all densities); write a line per shape.
 dose times must be >= 0.
 'Q' is not declared; give a compartment, a field or a slice of a field.
+a dose at steady state repeats every dosing interval: write it as 'dose depot at t=0 to 144 every 12: 100 steady'.
+dose into 'B': an infusion (duration=) goes into a compartment or one element of a field.
+```
+
+### reset
+
+**Syntax** `reset at t=`*t1*`, `*t2*`, …`
+
+**Meaning** At each time the state goes back to its starting values (NONMEM's EVID 3); a
+dose at the same time is given after it (EVID 4). Part of the model's doses: a regimen
+given at simulation replaces it too. See
+[Steady-state doses and resets](../guide/doses.md#steady-state-doses-and-resets).
+
+**Example**
+
+```tq
+reset at t=48
+reset at t=48, 96
+```
+
+**Python** `m.reset(times=[48, 96])`
+
+**Errors**
+
+```text
+write a reset as 'reset at t=48' (or 'reset at t=48, 96').
 ```
 
 ### lag
@@ -763,6 +810,35 @@ write it as 'lag depot = formula' (a place, then '=' and a formula of parameters
 a lag applies to a whole place; write its name only.
 a lag uses 'P' (a compartment); it may use parameters and coordinates only.
 lag: 'P' already has a lag; give one per place.
+```
+
+### duration, rate
+
+**Syntax** `duration` *place* `=` *formula*; `rate` *place* `=` *formula*
+
+**Meaning** The duration (or the rate) of an infusion into the place whose duration (or
+rate) the model sets: a regimen's `tq.infusion(…, amount=100, duration="model")` (NONMEM's
+RATE -2) keeps its amount and lasts *formula*, its rate amount ÷ duration;
+`rate="model"` (RATE -1) runs at *formula*, its duration amount ÷ rate. A formula of
+parameters, > 0, read once per run, as a lag; the infusion's end moves with it, with
+derivatives. One of each per place. See
+[Infusions set by the model](../guide/doses.md#infusions-whose-duration-or-rate-the-model-sets).
+
+**Example**
+
+```tq
+param D1=2, R1=50
+duration centr = D1
+rate centr = R1
+```
+
+**Python** `m.infusion_duration(centr, "D1")`; `m.infusion_rate(centr, "R1")`
+
+**Errors** as for `lag`, and
+
+```text
+duration: 'P' already has a duration; give one per place.
+duration of 'centr': must be > 0 (found -1).
 ```
 
 ### bioavailability

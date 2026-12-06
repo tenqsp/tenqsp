@@ -332,15 +332,15 @@ def _shape_key(scenario) -> tuple:
             "pieces",
             tuple((b.target, b.where, repr(b.shape), b.time, b.steady, b.interval)
                   for b in reg.boluses),
-            tuple((f.target, f.where, repr(f.shape), f.start, f.duration, f.steady, f.interval)
-                  for f in reg.infusions),
+            tuple((f.target, f.where, repr(f.shape), f.start, f.duration, f.steady, f.interval,
+                   f.model, f.formula) for f in reg.infusions),
             tuple(r.time for r in reg.resets),
         )  # fmt: skip
     elif isinstance(reg, Regimen):
         shape = (
             "regimen",
             tuple((b.target, b.where, repr(b.shape)) for b in reg.boluses),
-            tuple((f.target, f.where, repr(f.shape)) for f in reg.infusions),
+            tuple((f.target, f.where, repr(f.shape), f.model, f.formula) for f in reg.infusions),
         )
     else:
         shape = ("model doses",)
@@ -374,14 +374,18 @@ def _wrt_and_x(scenario) -> tuple[list[str], list[float]]:
         for i, b in enumerate(reg.boluses, start=1):
             names.append(f"dose {i} amount")
             x.append(b.amount)
-        for i, f in enumerate(reg.infusions, start=1):
-            names.append(f"infusion {i} rate")
-            x.append(f.rate)
+        for i, f in enumerate(reg.infusions, start=1):  # (a model-set one: its amount)
+            names.append(f"infusion {i} {'rate' if f.model is None else 'amount'}")
+            x.append(f.rate if f.model is None else f.amount)
     elif isinstance(reg, Regimen):
         for i, b in enumerate(sorted(reg.boluses, key=lambda b: b.time), start=1):
             names += [f"dose {i} amount", f"dose {i} time"]
             x += [b.amount, b.time]
         for i, f in enumerate(sorted(reg.infusions, key=lambda f: f.start), start=1):
+            if f.model is not None:  # its duration or rate set by the model
+                names += [f"infusion {i} amount", f"infusion {i} start"]
+                x += [f.amount, f.start]
+                continue
             names += [f"infusion {i} rate", f"infusion {i} duration", f"infusion {i} start"]
             x += [f.rate, f.duration, f.start]
     return names, x
@@ -542,6 +546,7 @@ def pre_run(sim, scenario=None, *, until="steady", t_max: float = 1e6) -> PreRun
         )
     t0 = 0.0 if sc.start is None else sc.start
     start = sc.initial_vector(cm)
+    sc = _plain_numbers(cm, sc, t0)
     if isinstance(until, (int, float)) and not isinstance(until, bool):
         if not until > 0:
             raise ValueError(f"until= takes 'steady' or a time > 0, not {until!r}.")
@@ -566,6 +571,24 @@ def pre_run(sim, scenario=None, *, until="steady", t_max: float = 1e6) -> PreRun
             ) from None
         return _steady_cycles(sim, cm, sc, t0, start, t_max)
     return _steady_rest(sim, cm, sc, t0, start, t_max)
+
+
+def _plain_numbers(cm, sc, t0):
+    """The scenario with the model's own doses as a regimen if they include an infusion, a
+    dose at steady state or a reset, and every infusion whose duration or rate the model
+    sets given as numbers at the scenario's values (a pre-run needs no derivatives)."""
+    from tenqsp.series import split as series_split
+    from tenqsp.steady import numeric_infusions
+
+    plain, _ = series_split(cm, sc.params or None, t0)
+    th = cm.theta(plain)
+    reg = sc.regimen
+    if not isinstance(reg, Regimen):
+        if not cm.doses_as_regimen:
+            return sc
+        reg = cm.model_regimen(th)
+    reg = numeric_infusions(cm, reg, th)
+    return sc if reg is sc.regimen else sc.replace(regimen=reg)
 
 
 def _solve(sim, cm, sc, a, b, regimen, start):

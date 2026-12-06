@@ -105,6 +105,38 @@ def has_cuts(regimen) -> bool:
     return isinstance(regimen, Regimen) and regimen.cuts
 
 
+def numeric_infusions(cm, regimen, th):
+    """``regimen`` with each infusion whose duration or rate the model sets given as plain
+    numbers at ``th`` (for what needs no derivatives: pre-runs)."""
+    if not isinstance(regimen, Regimen) or not any(f.model for f in regimen.infusions):
+        return regimen
+    values = cm.rate_values(th)
+    out = []
+    for e in regimen.events:
+        if isinstance(e, Infusion) and e.model is not None:
+            dur, rate, _ = cm.infusion_numbers(e, values)
+            e = dataclasses.replace(e, duration=dur, rate=rate, model=None, total=None,
+                                    formula=None)  # fmt: skip
+        out.append(e)
+    return Regimen(out)
+
+
+def regimen_to_run(cm, regimen, params, theta, t_span):
+    """The regimen a run uses: as given, or (None) the model's own doses as a regimen when
+    they include an infusion, a dose at steady state or a reset (``doses_as_regimen``),
+    amounts at the parameters at the start; otherwise None (the model's doses)."""
+    if regimen is not None or not getattr(cm, "doses_as_regimen", False):
+        return regimen
+    from tenqsp.series import split as series_split
+
+    if params is not None and theta is not None:
+        raise ValueError(
+            "Give either params= (changes by name) or theta= (whole vector), not both."
+        )
+    plain, _ = series_split(cm, params, float(t_span[0]))
+    return cm.model_regimen(cm._th(cm.theta(plain) if theta is None else theta))
+
+
 def _cells(cm, e, th):
     role = "infusion" if isinstance(e, Infusion) else "dose"
     return cm.event_cells(e.target, e.where, e.shape, th, role)
@@ -156,6 +188,11 @@ def make_plan(cm, regimen, t0, t1, times, at_dose, th, over_time) -> Plan:
     check_at_dose(at_dose)
     cuts = cuts_of(regimen, t0, t1)
     lag, _ = cm.arrival(th)
+    values = cm.rate_values(th) if regimen.infusions else None  # durations set by the model
+
+    def duration(e):
+        return cm.infusion_numbers(e, values)[0]
+
     for c in cuts:
         steady = c.replace + c.add
         if not steady:
@@ -181,11 +218,12 @@ def make_plan(cm, regimen, t0, t1, times, at_dose, th, over_time) -> Plan:
                     f"A dose at steady state into '{e.target}' at t = {c.time:g}: its lag "
                     f"({late:g}) is not shorter than the interval ({c.interval:g})."
                 )
-            if isinstance(e, Infusion) and late + e.duration > c.interval * (1 + 1e-12):
+            if isinstance(e, Infusion) and late + duration(e) > c.interval * (1 + 1e-12):
+                set_by = f" (its {e.model} set by the model)" if e.model is not None else ""
                 raise ValueError(
                     f"An infusion at steady state into '{e.target}' at t = {c.time:g}: its lag "
-                    f"plus duration ({late + e.duration:g}) is longer than the interval "
-                    f"({c.interval:g})."
+                    f"plus duration ({late + duration(e):g}){set_by} is longer than the "
+                    f"interval ({c.interval:g})."
                 )
 
     starts = [t0] + [c.time for c in cuts if c.time > t0]
@@ -202,7 +240,7 @@ def make_plan(cm, regimen, t0, t1, times, at_dose, th, over_time) -> Plan:
                 continue
             cells, _ = _cells(cm, e, th)
             late = max((float(lag[i]) for i in cells), default=0.0)
-            end = e.time + late if isinstance(e, Bolus) else e.stop + late
+            end = e.time + late if isinstance(e, Bolus) else e.time + duration(e) + late
             if end > c.time or (isinstance(e, Bolus) and end == c.time):
                 raise ValueError(
                     f"A dose into '{e.target}' given at t = {e.time:g} is still arriving at "

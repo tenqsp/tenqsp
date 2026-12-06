@@ -234,8 +234,9 @@ def solve(
         or ``"both"`` (two rows, before then after; ``sol.times`` repeats the time). A time
         in ``times`` given as ``tq.before(12)`` is read before the doses whatever this is.
     """
-    from tenqsp.steady import has_cuts
+    from tenqsp.steady import has_cuts, regimen_to_run
 
+    regimen = regimen_to_run(cm, regimen, params, theta, t_span)
     if has_cuts(regimen):  # resets or steady-state doses: the run in pieces (``steady``)
         from tenqsp import steady
 
@@ -308,10 +309,12 @@ def solve(
             boluses += [
                 (b.time, b.target, int(c), b.amount * w) for c, w in zip(cells, shares, strict=True)
             ]
+        values = cm.rate_values(th) if regimen.infusions else None  # set by the model
         for f in regimen.infusions:
             cells, shares = cm.event_cells(f.target, f.where, f.shape, th, "infusion")
+            dur, rate, _ = cm.infusion_numbers(f, values)
             infusions += [
-                (f.start, f.stop, f.target, int(c), f.rate * w)
+                (f.start, f.start + dur, f.target, int(c), rate * w)
                 for c, w in zip(cells, shares, strict=True)
             ]
     for td, target, _, _ in boluses:

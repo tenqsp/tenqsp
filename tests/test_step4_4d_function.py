@@ -125,7 +125,7 @@ def test_failures_give_nan_with_a_reason(oral):
     f = sim.function(sc, wrt=["tlag"])
     y = f(jnp.array([-1.0]))["conc"]
     assert np.all(np.isnan(y))
-    assert f.status(jnp.array([-1.0])) == "a lag or bioavailability below 0 or not finite"
+    assert f.status(jnp.array([-1.0])).startswith("a lag or bioavailability below 0 or not finite")
     g = jax.grad(lambda x: jnp.sum(f(x)["conc"]))(jnp.array([-1.0]))
     assert np.all(np.isnan(g))
     assert np.all(np.isfinite(jax.grad(lambda x: jnp.sum(f(x)["conc"]))(f.x0)))
