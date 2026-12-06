@@ -85,8 +85,9 @@ _STATUS = {
     "forth)",
     jb.TOO_MANY_EXTINCTIONS: f"more than {jb.EXTINCTION_RECORDS} extinctions",
     jb.BAD_ARRIVAL: "a lag or bioavailability below 0 or not finite",
-    jb.BAD_REGIMEN: "a dose or infusion moved before the start, or a negative amount, rate or "
-    "duration",
+    jb.BAD_REGIMEN: "a dose or infusion moved before the start (or across a reset or "
+    "steady-state time), or a negative amount, rate or duration",
+    12: "no steady state within the most dosing intervals tried",
     jb.SWITCH_CAPACITY: "more switch times than at the scenario's values (make a new "
     "sim.function(...) at this x)",
     RECORD_FULL: (
@@ -1004,7 +1005,7 @@ def _inputs(x, data, model_doses):
 
     def scatter(x):
         put = lambda base, idx: (  # noqa: E731
-            base.at[idx[1]].set(x[idx[0]] * idx[2]) if idx[0].shape[0] else base
+            base.at[idx[1]].set(x[idx[0]] * idx[2], mode="drop") if idx[0].shape[0] else base
         )
         theta = put(data["theta"], data["x_theta"])
         b_time = put(data["b_time"], data["x_dose_time"])
@@ -1320,6 +1321,22 @@ def function(
     backend="jax",
 ) -> Function | FunctionBatch:
     """See ``function``."""
+    from tenqsp import steady_function as sf
+
+    scenarios = list(scenario) if isinstance(scenario, list | tuple) else [scenario]
+    if sf.has_cuts([s for s in scenarios if hasattr(s, "regimen")]):
+        # resets or steady-state doses: the run in pieces
+        if isinstance(scenario, list | tuple):
+            return sf.PiecedFunctionBatch(
+                sim, scenario, wrt=wrt, derivatives=derivatives, record_room=record_room,
+                batch="vmap" if batch is None else batch, check=check, backend=backend,
+            )  # fmt: skip
+        if backend != "jax":
+            raise ValueError("backend='native' is for a list of scenarios (sim.function([...])).")
+        if batch is not None:
+            raise ValueError("batch= is for a list of scenarios (sim.function([sc1, sc2, ...])).")
+        return sf.PiecedFunction(sim, scenario, wrt=wrt, derivatives=derivatives,
+                                 record_room=record_room)  # fmt: skip
     if isinstance(scenario, list | tuple):
         return FunctionBatch(
             sim, scenario, wrt=wrt, derivatives=derivatives, record_room=record_room,
@@ -1338,4 +1355,4 @@ def sensitivity(sim, scenario=None, *, wrt, relative: bool = False) -> Sensitivi
     """See ``sensitivity``."""
     if not isinstance(relative, bool):
         raise TypeError("relative= is True or False.")
-    return Sensitivity(Function(sim, scenario, wrt=wrt), relative=relative)
+    return Sensitivity(function(sim, scenario, wrt=wrt), relative=relative)

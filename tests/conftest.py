@@ -423,6 +423,10 @@ def _use_jax_backend(replay: bool = False, gradients: bool = False):
             return scipy_solve(self, t_span, **options)
         _V9["jax"] += 1
         _V9["sparse"] += jax_backend.tier(self) == "sparse"
+        reg = options.get("regimen")
+        if reg is not None and reg.cuts:  # run in pieces (resets, steady state): no one record
+            _V9["replay_skipped"] += bool(replay)
+            return sol
         if replay:
             _check_replay(self, t_span, options)
         if gradients:

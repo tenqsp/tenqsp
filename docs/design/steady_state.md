@@ -1,0 +1,127 @@
+<!--
+SPDX-FileCopyrightText: 2026 Yonsei University Health System
+SPDX-License-Identifier: Apache-2.0
+-->
+# Steady-state doses, resets and model-set rates
+
+Status: API approved 2026-12-06; phase 1 built (2026-12-06): steady state and resets in
+regimens, tables, the scipy and JAX solves, batches and simulator functions with forward
+derivatives. Phases 2 and 3 to come.
+
+## API
+
+```python
+tq.bolus("depot", 100, start=0, every=12, n=7, steady=True)   # SS=1
+tq.bolus("depot", 100, start=0, every=12, steady="add")       # SS=2
+tq.infusion("centr", amount=100, duration=2, start=0, every=12, n=7, steady=True)
+tq.reset(at=48)                                               # EVID 3
+tq.reset(at=48) + tq.bolus("depot", 100, times=[48])          # EVID 4: the reset first
+tq.infusion("centr", amount=100, duration="model")            # RATE=-2
+tq.infusion("centr", amount=100, rate="model")                # RATE=-1
+```
+
+```tq
+dose depot at t=0 to 144 every 12: 100 steady
+dose depot at t=0 to 144 every 12: 100 steady add
+reset at t=48
+dose centr at t=0 to 72 every 12: 100 over 2
+dose centr at t=0: 100 over D1
+duration centr = D1
+rate centr = R1
+```
+
+`regimen_from_table` reads SS (1, 2) with II, EVID 3 and 4, and RATE -1 and -2.
+
+## Meaning
+
+- **`steady=True` (SS=1)** on a regimen repeated every `II` (`every=`): at the regimen's
+  first time `t`, the state is replaced by the periodic steady state that this dose, given
+  every `II` forever, reaches just before a dose; then the dose at `t` is given and the
+  regimen goes on. Everything before `t` is forgotten (NONMEM: the compartments are reset).
+- **`steady="add"` (SS=2):** what the regimen adds at steady state, `y* - y_start` (the
+  steady state as for SS=1, minus the run's starting values: for a PK model starting empty,
+  the steady-state amounts), is *added* to the state just before `t` (superposition, as
+  NONMEM assumes; exact for linear models whose starting values are their own baseline).
+- **`tq.reset(at=t)` (EVID 3):** at `t` the state goes back to the run's starting values
+  (the model's own, with the scenario's `initial=`), parameters set by events go back to
+  their starting values and `once` events may fire again. With a dose at the same time
+  (EVID 4) the reset comes first.
+- Order at one time: reset, then SS=1 replacement, then SS=2 addition, then the doses.
+- The steady state is computed with the parameters as they are at `t`. Refused: no interval;
+  an infusion longer than its interval; two steady regimens at one time with different
+  intervals; a model with events (the cycles would have to replay them); a parameter given
+  over time (`tq.series`) that changes during the cycle `[t, t + II)`.
+
+## Mechanism
+
+**Pieces.** After a reset or an SS=1 replacement at `t` the run does not depend on the
+state before `t`. A run is cut at those times into consecutive pieces; each piece is an
+ordinary run from a given starting state (`initial`), and the pieces' outputs, ledgers and
+event lists are joined. A row before the doses at a cut time (`at_dose`) reads the end of
+the piece before. An SS=2 addition starts the next piece from the previous piece's end plus
+the steady state. The backends are unchanged except that the starting state becomes an input
+with a tangent (below). In a batch every piece is one more run.
+
+**The steady state** is the fixed point `y* = Φ(y*)`, with `Φ(y)` the state one interval
+after starting from `y` just before the dose(s), giving them, integrating to `t + II`.
+Found by repeating cycles (the rule of `pre_run(until="steady")`: two cycles in a row end in
+the same state within the tolerances), giving up with an error after `t_max`.
+
+**Derivatives** (simulator functions): by the implicit function theorem,
+`dy*/dθ = (I - Φ_y)^-1 Φ_θ`, with `Φ_y` (n × n, forward derivatives with respect to the
+starting state) and `Φ_θ` from the same program over one interval. The starting state of a
+piece is a program input with a tangent (`y_start` in `jax_backend._program`, today fixed).
+Cost: n extra directions per cycle map; refused above a number of states where the dense
+solve is unreasonable. Reverse derivatives: through the same rule.
+
+**Model-set rates (RATE -1/-2).** `duration centr = D1` / `rate centr = R1` are compartment
+properties like `lag`: formulas of parameters, read once per run. An infusion with
+`duration="model"` keeps its amount and takes its duration from the formula (its rate is
+amount / duration); `rate="model"` the reverse. The infusion's stop time then moves with the
+parameter, as a lag moves a dose (`arrive` in `jax_backend`), with derivatives.
+
+## As built (phase 1)
+
+- **Regimen events.** `Bolus` and `Infusion` carry `steady` (`"replace"` or `"add"`) and
+  `interval` on the first event of a steady regimen; `Reset(time)` is a third kind of
+  event. `to_list`/`from_list` (kind `"reset"`), `repr`, `+` and equality cover them;
+  `Regimen.cuts` says whether a regimen has any, `Regimen.plain()` drops them.
+  `tq.bolus(..., steady=)` and `tq.infusion(..., steady=)` need `every=`; `n` may be left out
+  (one dose at steady state).
+- **Plan** (`steady.make_plan`): cuts at the resets and steady doses in `[t0, t1]`; a piece
+  per stretch, holding the doses *given* in it (flags dropped); output rows assigned by
+  `output_rows` with the cut times counted as dose times. A before-row at a cut reads the end
+  of the piece before (the starting values for a cut at `t0`). A cut at the last output time
+  gets a short solve read only at its start. Each piece but the last has an extra
+  before-row at its end (its end state), dropped from the output.
+- **Edges decided.** Doses given before a reset or SS=1 are forgotten: the rest of an infusion
+  running then and a lagged dose not yet arrived (as NONMEM ends infusions in progress at a
+  reset). Before an SS=2 time such a dose is refused (it would have to be carried into the
+  next piece). The cycle map gives the steady doses with their lags and bioavailabilities;
+  a bolus lag not shorter than the interval, or an infusion whose lag plus duration exceeds
+  it, is refused. SS=1 and SS=2 at one time both apply, in that order (two fixed points).
+- **Steady state.** Cycles `y <- Phi(y)` from the run's starting values; converged when
+  the change is within the tolerances and, with a rate of convergence `q` known, the
+  estimated distance left (`err q / (1 - q)`) is too, or the change is below a tenth of the
+  tolerances (integration noise); when `q` is steady within 1 % over three cycles the
+  iterate jumps ahead geometrically (kept only if finite and keeps non-negative states
+  non-negative; the next cycles check it). At most 1,000 cycles. Host solves (`steady.solve`):
+  one backend solve per cycle. JAX (`steady_function`): a `while_loop` with the same rule.
+- **JAX functions.** The program takes `dot["y_start"]` (a tangent of the starting state).
+  A scenario becomes K pieces run by one `lax.scan`; each piece's start is data (starting
+  values, end of the piece before, steady state), plus an added steady state, so plain and
+  pieced scenarios share one build and one `vmap`. `dy*/dx = (I - Phi_y)^-1 Phi_x` from one
+  run of `p + n` directions at the steady state; refused above 500 states. A moved dose time
+  past its piece's end (where a cut follows) gives `BAD_REGIMEN`; the time of a dose at a cut
+  cannot be in `wrt`. Batches (`sim.batch`, JAX) group pieced scenarios by all their times.
+- **Refused for now:** reverse derivatives (`derivatives="auto"` picks forward), second
+  derivatives, `backend="native"`, `batch="stacked"`, `pre_run(until="steady")` with such a
+  regimen.
+
+## Phases
+
+1. Steady state and resets: regimens, tables, scipy and JAX solves, simulator functions with
+   forward derivatives, batches. **Done.**
+2. Model-set rates and duration; infusions, `steady` and `reset` in model files
+   (`m.to_text()` round trip).
+3. A steady-state section in Tutorial 14; reverse derivatives (not in phase 1).

@@ -131,6 +131,16 @@ def solve(
     ``solve``, plus ``max_steps`` (per segment). There is
     no Radau fallback inside JAX: a failure raises ``SolverError`` naming where, and
     suggesting ``backend="scipy"``."""
+    from tenqsp.steady import has_cuts
+
+    if has_cuts(regimen):  # resets or steady-state doses: the run in pieces (``steady``)
+        from tenqsp import steady
+
+        return steady.solve(
+            solve, cm, t_span, times=times, params=params, theta=theta, method=method,
+            rtol=rtol, atol=atol, max_step=max_step, ledger=ledger, regimen=regimen,
+            initial=initial, max_steps=max_steps, at_dose=at_dose,
+        )  # fmt: skip
     if cm.n_states == 0:  # a model given by formulas of t: the scipy path, which runs no solver
         from tenqsp.backends.scipy_backend import solve as scipy_solve
 
@@ -274,6 +284,11 @@ def _prepare(
     number per state; NaN: the model's own initial value), or None."""
     if method != "BDF":
         raise ValueError(f"The JAX backend has method 'BDF' only, not {method!r}.")
+    if regimen is not None and regimen.cuts:  # solve and sim.function cut such a run first
+        raise ValueError(
+            "A regimen with steady-state doses or resets runs in pieces: use m.solve, a "
+            "simulator or sim.function, which cut it there."
+        )
     why = _unsupported(cm)
     if why is not None:
         raise NotImplementedError(
@@ -693,7 +708,7 @@ def _program(
         SER = ser_t is not None  # parameters given over time
         ser_t_flat = ser_t.reshape(-1) if SER else jnp.zeros(0)
 
-        def inputs(theta, b_time, b_amount, i_start, i_stop, i_rate):
+        def inputs(theta, b_time, b_amount, i_start, i_stop, i_rate, y_st=None):
             measure = cm._measure_impl(theta, geom)
             if model_doses:
                 k = b_time.shape[0]
@@ -704,16 +719,20 @@ def _program(
                 i_rate,
             )  # fmt: skip
             y0 = cm._y0_impl(theta, geom)
-            if y_start is not None:  # a given starting state (a pre-run's end): fixed
-                y0 = jnp.where(jnp.isnan(y_start), y0, y_start)
+            if y_st is not None:  # a given starting state (a pre-run's end, or a piece's
+                # start: with a tangent, ``dot["y_start"]``; NaN: the model's own value)
+                y0 = jnp.where(jnp.isnan(y_st), y0, y_st)
             return (measure, b_amount, b_time, i_start, i_stop, rise, i_rise, y0), bad
 
         if model_doses:
             b_amount = jnp.zeros_like(b_time)
         primals = (theta, b_time, b_amount, i_start, i_stop, i_rate)
+        names_in = ("theta", "b_time", "b_amount", "i_start", "i_stop", "i_rate")
+        if y_start is not None:
+            primals += (y_start,)
+            names_in += ("y_start",)
         carry = steer or P
         if carry:
-            names_in = ("theta", "b_time", "b_amount", "i_start", "i_stop", "i_rate")
             lead = (P,) if P else ()
             tangents = tuple(
                 jnp.zeros(lead + p.shape) if dot.get(k) is None else dot[k]
