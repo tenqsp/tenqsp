@@ -106,6 +106,7 @@ nav:
       - 11 Phage plaque fronts: tutorials/11_phage_plaque_fronts.ipynb
       - 12 Drug tolerance continuum: tutorials/12_drug_tolerance_continuum.ipynb
       - 13 Events: tutorials/13_events.ipynb
+      - 14 Troughs and covariates: tutorials/14_troughs_and_covariates.ipynb
   - Reference:
       - Notation: reference/notation.md
       - Python API:
