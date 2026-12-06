@@ -251,13 +251,14 @@ hours. The observation row (EVID 0) is skipped.
 | `RATE` | 0 or missing: a bolus; above 0: an infusion of AMT at that rate |
 | `DUR` | an infusion of AMT over DUR (give RATE or DUR, not both) |
 | `ADDL`, `II` | ADDL more doses, every II |
-| `EVID` | 1 is a dose; 0 and 2 are skipped |
+| `SS` | 1: the dose at steady state, the state replaced; 2: its steady state added; both need II ([below](#steady-state-doses-and-resets)) |
+| `EVID` | 1 is a dose; 0 and 2 are skipped; 3 is a reset; 4 a reset, then the dose |
 
 Column names are case-insensitive, and `.` or an empty cell counts as missing. Other columns
 (`DV`, covariates) are not read. Some records are refused with a message rather than read
-differently from NONMEM: resets (EVID 3 or 4), steady-state doses (SS), a rate modelled in
-the model (RATE = -1 or -2), and a table with several subjects (read it with
-`tq.regimens_from_table`, below).
+differently from NONMEM: a rate modelled in the model (RATE = -1 or -2), SS with II = 0 (a
+constant infusion at steady state), SS on a row that is not a dose, and a table with several
+subjects (read it with `tq.regimens_from_table`, below).
 
 A table with several subjects gives one regimen per subject with `tq.regimens_from_table`,
 a dictionary from ID to regimen, in the order the subjects first appear. Each subject's rows
@@ -409,6 +410,121 @@ on every backend. A batch takes `tq.before` marks and `at_dose="before"`, but no
 (it needs one row per output time); pre-runs end after the doses at their end.
 [Tutorial 14](../tutorials/14_troughs_and_covariates.ipynb) follows troughs over five days
 of dosing.
+
+## Steady-state doses and resets
+
+Two NONMEM records change the state itself rather than adding to it: a dose given **at
+steady state** (SS) and a **reset** (EVID 3). Both are part of a regimen.
+
+**`steady=True`** (SS=1) on a repeated dose starts it at steady state: at the regimen's first
+time the state is replaced by the periodic steady state that this dose, given every
+`every` forever, reaches just before a dose. Then the dose there is given, and the regimen
+goes on. Everything before that time is forgotten. With a one-compartment model the trough
+is D·e^{-kτ}/(1 - e^{-kτ}):
+
+```python
+one = tq.Model.from_text("""
+model one
+param CL=2, V=10
+d_t(A) = -CL/V*A
+observable conc = A/V
+""")
+ss_reg = tq.bolus("A", 100, start=0, every=12, n=3, steady=True)
+print(ss_reg)                             # the first dose "at steady state (every 12)"
+s_ss = one.solve((0, 36), times=[tq.before(0), 0, tq.before(12), 12, 36], regimen=ss_reg)
+print(s_ss["A"].round(2))                 # [9.98 109.98 9.98 109.98 9.98]
+k = 0.2
+assert np.isclose(s_ss["A"][0], 100 * np.exp(-12 * k) / (1 - np.exp(-12 * k)), rtol=1e-5)
+print(s_ss.ledger.table("A"))             # the steady state booked as "steady state"
+```
+
+The steady state stands for the dosing history (the dose given every 12 for ever), so
+`tq.before(0)` reads the steady state just before the dose there, the trough; `0` reads it
+after, with the dose. `n` is the number of doses as usual; left out,
+the regimen is one dose at steady state.
+
+**`steady="add"`** (SS=2) adds the steady state to the state there instead of replacing
+it: what the repeated dose adds at steady state (its steady state minus the run's starting
+values) is added to whatever the state already holds. That is superposition, exact for a
+linear model whose starting values are its own baseline (a PK model starting empty):
+
+```python
+add = tq.bolus("A", 50, times=[0]) + tq.bolus("A", 100, start=24, every=12, steady="add")
+s_add = one.solve((0, 30), times=[tq.before(24), 24], regimen=add)
+print(s_add["A"].round(2))                # [10.39 110.39]: 50 e^-4.8 + 9.98, then + 100
+```
+
+**`tq.reset(at=t)`** (EVID 3) puts the state back to the run's starting values (the model's
+own, with a scenario's `initial=`). Parameters that events set go back to their starting
+values, and `once` events may fire again. A dose at the same time is given after the reset
+(EVID 4):
+
+```python
+again = tq.bolus("A", 100, times=[0, 12]) + tq.reset(at=24) + tq.bolus("A", 100, times=[24])
+s_again = one.solve((0, 36), times=[12, tq.before(24), 24, 36], regimen=again)
+print(s_again["A"].round(2))              # [109.07 9.89 100. 9.07]
+```
+
+The rules:
+
+- **The order at one time**: the reset, then a steady state replacing the state, then a
+  steady state added, then the doses there (the steady dose among them).
+- **Outputs at that time** read the state after it, as at a dose. `tq.before(t)` and
+  `at_dose="before"` read it before the doses there: at a steady state, the steady state
+  (the trough before the steady dose; added to the state there for `"add"`), also when a
+  reset comes first; at a reset alone, the state before the reset (at the start of the run,
+  its starting values).
+- **What is forgotten**: doses given before a reset or a replacing steady state, including
+  the rest of an infusion running then and a dose whose lag has not brought it in yet.
+  Before an added steady state such a dose is refused, since it would have to be kept.
+- **The steady state** uses the parameters as they are at its time, and the model's lags and
+  bioavailabilities. It is found by repeating dosing intervals until two in a row end in the
+  same state within the tolerances (allowing for how slowly they converge, and jumping ahead
+  when they converge at a steady rate); `sol.stats["steady_cycles"]` counts them. No steady
+  state after 1,000 intervals is an error.
+- **The ledger** books what a reset or a steady state changes under `reset` and
+  `steady state`, so the books still close.
+- **Refused**, with the reason: `steady=` without `every=`; an infusion longer than its
+  interval, or a lag (plus the infusion's duration) longer than it; two steady doses at one
+  time with different intervals; a model with [events](events.md) (the cycles would have to
+  replay them); a parameter given over time (`tq.series`) that changes within the first
+  interval.
+
+In a dose table, SS=1 or 2 with II reads as `steady=True` or `"add"` with `every=II` (and
+ADDL more doses), EVID 3 as a reset, and EVID 4 as a reset and the dose:
+
+```python
+df_ss = pd.DataFrame({
+    "TIME": [0, 48, 72],
+    "AMT":  [100, 0, 200],
+    "CMT":  [1, 1, 1],
+    "EVID": [1, 3, 4],
+    "SS":   [1, 0, 0],
+    "II":   [12, 0, 0],
+    "ADDL": [3, 0, 0],
+})
+print(tq.regimen_from_table(df_ss, targets={1: "A"}))   # 4 doses from steady state, 2 resets
+```
+
+Steady states and resets run on the scipy and JAX backends, in scenarios (and their JSON),
+batches and simulator functions. `sim.function` takes their derivatives forward (`"auto"`
+chooses forward for them): the steady state's derivatives come from the steady state itself
+(the implicit function theorem), not from differentiating the cycles. Here the trough's
+concentration with respect to CL and V:
+
+```python
+import jax
+
+sim_ss = one.simulator(outputs=["conc"])
+f_ss = sim_ss.function(tq.Scenario(regimen=ss_reg, times=[tq.before(12)]), wrt=["CL", "V"])
+print(jax.jacfwd(lambda x: f_ss(x)["conc"])(f_ss.x0))   # [[-1.3167  0.1636]]
+```
+
+Not yet: reverse derivatives (`derivatives="reverse"`), second derivatives, the native
+backend and stacked batches refuse these regimens with the reason; derivatives through a
+steady state of a model with more than 500 states are refused too. A dose time in `wrt`
+moves within its piece of the run only: a dose given at a reset or steady-state time cannot
+move, and one moved across such a time gives NaN (`f.status` says why).
 
 ## What was given: `sol.doses` and `sol.infusions`
 

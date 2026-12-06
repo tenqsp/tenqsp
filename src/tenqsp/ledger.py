@@ -31,7 +31,8 @@ class Ledger:
       instantaneous, have no rate);
     - ``kinds[name][channel]``: reaction, hazard, transition, boundary, rate, routed, dose,
       infusion, bioavailability (the part of the doses that does not arrive, "not
-      absorbed") or extinction;
+      absorbed"), extinction, event, or reset and steady state (what a reset or a dose at
+      steady state changed at its time);
     - ``t0``: the start of the solve, where ``initial`` and the cumulative amounts begin.
     """
 

@@ -264,6 +264,10 @@ print(pre.state)                           # the end state by name
   rate of change is within the tolerances (|dy/dt| ≤ atol + rtol·|y|). Several doses that do
   not repeat at even intervals are refused: give a time instead.
 - `until=24 * 14` runs for a fixed time (two weeks).
+- A regimen with steady-state doses or resets is refused for `until="steady"` (it would
+  repeat them); give it plain, or a time. To start a run at steady state without a pre-run,
+  give its first dose `steady=True` ([Doses](doses.md#steady-state-doses-and-resets)): the
+  steady state is then part of the run, with derivatives.
 - It gives up at `t_max` (default 1e6 time units) with a warning and `pre.reached = False`.
 
 Start a scenario from it with `initial=pre`. The new scenario starts at its own t = 0 from

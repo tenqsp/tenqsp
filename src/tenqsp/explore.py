@@ -327,7 +327,16 @@ def _shape_key(scenario) -> tuple:
     and per-category labels given. Everything else that varies (values, dose amounts and
     times) is an input of that one call."""
     reg = scenario.regimen
-    if isinstance(reg, Regimen):
+    if isinstance(reg, Regimen) and reg.cuts:  # in pieces: every time is structure
+        shape = (
+            "pieces",
+            tuple((b.target, b.where, repr(b.shape), b.time, b.steady, b.interval)
+                  for b in reg.boluses),
+            tuple((f.target, f.where, repr(f.shape), f.start, f.duration, f.steady, f.interval)
+                  for f in reg.infusions),
+            tuple(r.time for r in reg.resets),
+        )  # fmt: skip
+    elif isinstance(reg, Regimen):
         shape = (
             "regimen",
             tuple((b.target, b.where, repr(b.shape)) for b in reg.boluses),
@@ -361,7 +370,14 @@ def _wrt_and_x(scenario) -> tuple[list[str], list[float]]:
                 "by label (a dict)."
             )
     reg = scenario.regimen
-    if isinstance(reg, Regimen):
+    if isinstance(reg, Regimen) and reg.cuts:  # in pieces: the times are structure
+        for i, b in enumerate(reg.boluses, start=1):
+            names.append(f"dose {i} amount")
+            x.append(b.amount)
+        for i, f in enumerate(reg.infusions, start=1):
+            names.append(f"infusion {i} rate")
+            x.append(f.rate)
+    elif isinstance(reg, Regimen):
         for i, b in enumerate(sorted(reg.boluses, key=lambda b: b.time), start=1):
             names += [f"dose {i} amount", f"dose {i} time"]
             x += [b.amount, b.time]
@@ -534,6 +550,11 @@ def pre_run(sim, scenario=None, *, until="steady", t_max: float = 1e6) -> PreRun
         return _pre(cm, sol, until, reached=True, until="time")
     if until != "steady":
         raise ValueError(f"until= takes 'steady' or a time > 0, not {until!r}.")
+    if isinstance(sc.regimen, Regimen) and sc.regimen.cuts:
+        raise ValueError(
+            "until='steady' repeats the regimen until it settles; this one has steady-state "
+            "doses or resets. Give it without them (steady=, tq.reset), or use until=<time>."
+        )
     if isinstance(sc.regimen, Regimen) and len(sc.regimen.events) > 1:
         try:
             _period(sc.regimen)
@@ -582,9 +603,7 @@ def _before(regimen, end):
     end only up to ``end``, as the solve stops there); the model's doses: None."""
     if not isinstance(regimen, Regimen):
         return None
-    return Regimen(
-        e for e in regimen.events if (e.time < end if isinstance(e, Bolus) else e.start < end)
-    )
+    return Regimen(e for e in regimen.events if e.time < end)
 
 
 def _rates_small(cm, sol, rtol, atol) -> bool:

@@ -97,9 +97,9 @@ def test_per_category_values_merge_label_by_label():
 @pytest.mark.parametrize(
     "extra, match",
     [
-        ({"EVID": [1, 4]}, "EVID 4"),
-        ({"EVID": [1, 3]}, "EVID 3"),
-        ({"SS": [1, 0]}, "steady state"),
+        ({"EVID": [1, 5]}, "EVID 5"),
+        ({"RATE": [-1, 0]}, "RATE -1"),
+        ({"SS": [1, 0]}, "needs II > 0"),
         ({"ID": [1, 2]}, "several subjects"),
         ({"ADDL": [1.5, 0], "II": [12, 0]}, "whole number"),
         ({"RATE": [50, 0], "DUR": [2, 0]}, "not both"),

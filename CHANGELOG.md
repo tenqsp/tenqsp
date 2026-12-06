@@ -6,6 +6,18 @@ versioning; `0.x` releases may change the API.
 ## [Unreleased]
 
 ### Added
+- **Steady-state doses and resets.** `steady=True` on a repeated dose (`tq.bolus`,
+  `tq.infusion`; NONMEM's SS=1) starts it at steady state, the state replaced by the
+  periodic steady state just before a dose; `steady="add"` (SS=2) adds that steady state to
+  the state there; `tq.reset(at=t)` (EVID 3) puts the state back to the run's starting
+  values, with a dose at the same time given after it (EVID 4). `regimen_from_table` and
+  `regimens_from_table` now read SS 1 and 2 with II (and ADDL), EVID 3 and EVID 4. On the
+  scipy and JAX backends, in scenarios and their JSON, batches and simulator functions with
+  forward derivatives (through the steady state by the implicit function theorem); the
+  ledger books them as `reset` and `steady state`. Refused with the reason: reverse and
+  second derivatives, the native backend and stacked batches, a model with events, and a
+  parameter given over time that changes within the steady state's interval.
+  [Doses and regimens](https://tenqsp.github.io/tenqsp/guide/doses/#steady-state-doses-and-resets).
 - **Outputs just before a dose.** `at_dose="before"` (every output before the doses at its
   time) or `"both"` (two rows at each dose time, the trough then the peak), as a run or
   simulator option, and `tq.before(12)` to mark single times in `times`. Exact (the state

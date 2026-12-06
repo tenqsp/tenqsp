@@ -11,7 +11,10 @@ doses written in the model, never adds to them. An empty ``Regimen()`` means no 
 - ``tq.bolus("depot", 100, times=[0, 12])`` or ``start=0, every=12, n=7``;
 - ``tq.infusion("centr", rate=50, duration=2, start=48)``: give two of ``rate``, ``amount``
   and ``duration`` (as NONMEM's RATE/AMT);
-- ``a + b`` combines regimens; ``tq.regimen_from_table(df)`` reads NONMEM-style columns.
+- ``a + b`` combines regimens; ``tq.regimen_from_table(df)`` reads NONMEM-style columns;
+- ``steady=True`` on a repeated dose starts it at steady state (NONMEM's SS=1),
+  ``steady="add"`` adds the steady state to the state there (SS=2), and ``tq.reset(at=48)``
+  puts the state back to its starting values (EVID 3); see ``tenqsp.steady``.
 
 Amounts are amounts: into a place with a volume (or a weighted field) the value rises by
 amount / volume, as for ``m.dose``.
@@ -40,9 +43,13 @@ class Bolus:
     amount: float
     where: Where = ()
     shape: str | None = None  # into a field over continuous axes: how the amount is spread
+    steady: str | None = None  # "replace" (SS=1) or "add" (SS=2): the first dose of a
+    # regimen given at steady state, repeated every ``interval``
+    interval: float | None = None
 
     def __post_init__(self):  # every way in (tq.bolus, JSON, a table) is checked here
         _check_event(self, time=self.time, amount=self.amount)
+        _check_steady(self)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -55,11 +62,23 @@ class Infusion:
     rate: float
     where: Where = ()
     shape: str | None = None  # into a field over continuous axes: how the rate is spread
+    steady: str | None = None  # as for a bolus
+    interval: float | None = None
 
     def __post_init__(self):
         _check_event(self, start=self.start, duration=self.duration, rate=self.rate)
         if not self.duration > 0:
             raise ValueError(f"An infusion duration must be > 0, not {self.duration:g}.")
+        _check_steady(self)
+        if self.steady is not None and self.duration > self.interval * (1 + 1e-12):
+            raise ValueError(
+                f"An infusion at steady state lasts at most its interval: duration "
+                f"{self.duration:g} > interval {self.interval:g}."
+            )
+
+    @property
+    def time(self) -> float:  # when it is given (as a bolus's time)
+        return self.start
 
     @property
     def stop(self) -> float:
@@ -70,16 +89,32 @@ class Infusion:
         return self.rate * self.duration
 
 
-class Regimen:
-    """Boluses and infusions; combine with ``+``. ``Regimen()`` is no doses."""
+@dataclasses.dataclass(frozen=True)
+class Reset:
+    """At ``time`` the state goes back to the run's starting values (NONMEM's EVID 3)."""
 
-    def __init__(self, events: Iterable[Bolus | Infusion] = ()):
+    time: float
+
+    def __post_init__(self):
+        v = self.time
+        if isinstance(v, bool) or not isinstance(v, (int, float, np.integer, np.floating)):
+            raise TypeError(f"A reset time must be a number, not {v!r}.")
+        if not math.isfinite(v):
+            raise ValueError(f"A reset time must be finite, not {v!r}.")
+        object.__setattr__(self, "time", float(v))
+
+
+class Regimen:
+    """Boluses, infusions and resets; combine with ``+``. ``Regimen()`` is no doses."""
+
+    def __init__(self, events: Iterable[Bolus | Infusion | Reset] = ()):
         events = tuple(events)
         for e in events:
-            if not isinstance(e, (Bolus, Infusion)):
-                raise TypeError(f"A regimen holds boluses and infusions, not {e!r}.")
-        key = lambda e: e.time if isinstance(e, Bolus) else e.start  # noqa: E731
-        self.events: tuple[Bolus | Infusion, ...] = tuple(sorted(events, key=key))
+            if not isinstance(e, (Bolus, Infusion, Reset)):
+                raise TypeError(f"A regimen holds boluses, infusions and resets, not {e!r}.")
+        self.events: tuple[Bolus | Infusion | Reset, ...] = tuple(
+            sorted(events, key=lambda e: e.time)
+        )
 
     def __add__(self, other: Regimen) -> Regimen:
         if not isinstance(other, Regimen):
@@ -106,18 +141,44 @@ class Regimen:
     def infusions(self) -> tuple[Infusion, ...]:
         return tuple(e for e in self.events if isinstance(e, Infusion))
 
+    @property
+    def resets(self) -> tuple[Reset, ...]:
+        return tuple(e for e in self.events if isinstance(e, Reset))
+
+    @property
+    def cuts(self) -> bool:
+        """Whether the regimen has a reset or a dose at steady state (the run is then cut
+        into pieces there, ``tenqsp.steady``)."""
+        return any(isinstance(e, Reset) or e.steady is not None for e in self.events)
+
+    def plain(self) -> Regimen:
+        """The doses alone, as ordinary doses: no resets, no steady-state flags."""
+        return Regimen(
+            dataclasses.replace(e, steady=None, interval=None)
+            for e in self.events
+            if not isinstance(e, Reset)
+        )
+
     def __repr__(self) -> str:
         if not self.events:
             return "Regimen() (no doses)"
         lines = []
         for e in self.events:
+            if isinstance(e, Reset):
+                lines.append(f"  reset at t = {e.time:g}")
+                continue
             tgt = _target_text(e.target, e.where) + (f" spread as {e.shape}" if e.shape else "")
+            ss = ""
+            if e.steady == "replace":
+                ss = f", at steady state (every {e.interval:g})"
+            elif e.steady == "add":
+                ss = f", its steady state added (every {e.interval:g})"
             if isinstance(e, Bolus):
-                lines.append(f"  bolus {e.amount:g} into {tgt} at t = {e.time:g}")
+                lines.append(f"  bolus {e.amount:g} into {tgt} at t = {e.time:g}{ss}")
             else:
                 lines.append(
                     f"  infusion {e.rate:g}/time into {tgt} from t = {e.start:g} for "
-                    f"{e.duration:g} (amount {e.amount:g})"
+                    f"{e.duration:g} (amount {e.amount:g}){ss}"
                 )
         return "Regimen:\n" + "\n".join(lines)
 
@@ -125,11 +186,15 @@ class Regimen:
     def to_list(self) -> list[dict]:
         out = []
         for e in self.events:
+            if isinstance(e, Reset):
+                out.append({"kind": "reset", "time": e.time})
+                continue
             d = dataclasses.asdict(e)
             d["kind"] = "bolus" if isinstance(e, Bolus) else "infusion"
             d["where"] = [list(p) for p in e.where]
-            if d["shape"] is None:
-                del d["shape"]
+            for key in ("shape", "steady", "interval"):
+                if d[key] is None:
+                    del d[key]
             out.append(d)
         return out
 
@@ -144,26 +209,59 @@ class Regimen:
                 events.append(Bolus(**d))
             elif kind == "infusion":
                 events.append(Infusion(**d))
+            elif kind == "reset":
+                d.pop("where", None)
+                events.append(Reset(**d))
             else:
-                raise ValueError(f"A regimen entry needs kind 'bolus' or 'infusion', not {kind!r}.")
+                raise ValueError(
+                    f"A regimen entry needs kind 'bolus', 'infusion' or 'reset', not {kind!r}."
+                )
         return cls(events)
 
 
-def bolus(target, amount, *, times=None, start=None, every=None, n=None, shape=None) -> Regimen:
+def bolus(
+    target, amount, *, times=None, start=None, every=None, n=None, shape=None, steady=None
+) -> Regimen:
     """Bolus doses: ``bolus("depot", 100, times=[0, 12])``, or repeated,
     ``bolus("depot", 100, start=0, every=12, n=7)`` (seven doses). ``amount`` is one number
     for every time or one per time. The target is a compartment, or one element of a field:
     ``C.at(organ="gut", sub="vascular")`` or ``"C[organ=gut, sub=vascular]"``, or a field over
     continuous axes with ``shape``, which spreads each amount as an initial value's shape
-    does: ``bolus("G", 100, times=[0, 12], shape=tq.point("g", at=0))``."""
+    does: ``bolus("G", 100, times=[0, 12], shape=tq.point("g", at=0))``.
+
+    ``steady=True`` (NONMEM's SS=1): at the first time the state is replaced by the steady
+    state this dose reaches when given every ``every`` forever (just before a dose), then
+    the doses go on; what came before is forgotten. ``steady="add"`` (SS=2): that steady
+    state, minus the run's starting values, is added to the state there instead. The steady
+    state stands for the dosing history: an output read just before the dose there
+    (``tq.before``) is its trough. With ``steady``, ``n`` may be left out (one dose, at
+    steady state)."""
     name, where = _target(target)
     shape = _shape_text(shape)
-    ts = _times(times, start, every, n, "bolus")
+    mode = _steady_mode(steady, times, every, "bolus")
+    ts = _times(times, start, every, 1 if (mode and n is None) else n, "bolus")
     amounts = _per_time(amount, len(ts), "bolus amount")
     for a in amounts:
         if a < 0:
             raise ValueError(f"A bolus amount must be >= 0, not {a:g}.")
-    return Regimen(Bolus(name, t, a, where, shape) for t, a in zip(ts, amounts, strict=True))
+    return Regimen(
+        Bolus(name, t, a, where, shape, *((mode, float(every)) if mode and k == 0 else ()))
+        for k, (t, a) in enumerate(zip(ts, amounts, strict=True))
+    )
+
+
+def reset(*, at) -> Regimen:
+    """Resets: at each time in ``at`` (a number or a list) the state goes back to the run's
+    starting values (the model's own, with a scenario's ``initial=``), parameters set by
+    events go back to their starting values and ``once`` events may fire again (NONMEM's
+    EVID 3). Doses at the same time are given after the reset (EVID 4:
+    ``tq.reset(at=48) + tq.bolus("depot", 100, times=[48])``). Doses given before a reset
+    are forgotten, including the rest of an infusion running then and a dose whose lag
+    has not yet brought it in."""
+    times = [_num(t, "reset time") for t in np.ravel(at)]
+    if not times:
+        raise ValueError("tq.reset: at= is empty.")
+    return Regimen(Reset(t) for t in times)
 
 
 def infusion(
@@ -177,13 +275,19 @@ def infusion(
     every=None,
     n=None,
     shape=None,
+    steady=None,
 ) -> Regimen:
     """Zero-order infusions: give two of ``rate`` (amount per time), ``amount`` and
     ``duration``, e.g. ``infusion("centr", rate=50, duration=2, start=48)``. Repeated:
     ``start=0, every=24, n=5``, or ``times=[...]`` (the start of each). Into a field over
-    continuous axes, ``shape`` spreads the rate as for ``bolus``."""
+    continuous axes, ``shape`` spreads the rate as for ``bolus``. ``steady=True`` or
+    ``"add"``: the first infusion at steady state, as for ``bolus`` (its duration at most
+    ``every``)."""
     name, where = _target(target)
     shape = _shape_text(shape)
+    mode = _steady_mode(steady, times, every, "infusion")
+    if mode and n is None:
+        n = 1
     three = (("rate", rate), ("amount", amount), ("duration", duration))
     given = [k for k, v in three if v is not None]
     if len(given) != 2:
@@ -212,7 +316,51 @@ def infusion(
         raise ValueError(f"An infusion duration must be > 0, not {duration_v:g}.")
     if rate_v < 0:
         raise ValueError(f"An infusion rate must be >= 0, not {rate_v:g}.")
-    return Regimen(Infusion(name, t, duration_v, rate_v, where, shape) for t in ts)
+    return Regimen(
+        Infusion(
+            name,
+            t,
+            duration_v,
+            rate_v,
+            where,
+            shape,
+            *((mode, float(every)) if mode and k == 0 else ()),
+        )  # fmt: skip
+        for k, t in enumerate(ts)
+    )
+
+
+def _steady_mode(steady, times, every, what: str) -> str | None:
+    """``steady=``: None/False (no), True ("replace", SS=1) or "add" (SS=2)."""
+    if steady is None or steady is False:
+        return None
+    if steady is True:
+        mode = "replace"
+    elif steady == "add":
+        mode = "add"
+    else:
+        raise ValueError(f"{what}: steady= is True (SS=1) or 'add' (SS=2), not {steady!r}.")
+    if every is None or times is not None:
+        raise ValueError(
+            f"{what}: steady= needs the dosing interval: give start= and every= (and n=, "
+            "the number of doses, or leave it out for one dose at steady state)."
+        )
+    return mode
+
+
+def _check_steady(event) -> None:
+    if event.steady is None:
+        if event.interval is not None:
+            raise ValueError("A dose's interval is given only with steady='replace' or 'add'.")
+        return
+    if event.steady not in ("replace", "add"):
+        raise ValueError(f"A dose's steady is 'replace' or 'add', not {event.steady!r}.")
+    v = event.interval
+    if isinstance(v, bool) or not isinstance(v, (int, float, np.integer, np.floating)):
+        raise ValueError(f"A dose at steady state needs its interval (a number), not {v!r}.")
+    if not (math.isfinite(v) and v > 0):
+        raise ValueError(f"A steady-state interval must be > 0 and finite, not {v!r}.")
+    object.__setattr__(event, "interval", float(v))
 
 
 def _shape_text(shape) -> str | None:
@@ -231,13 +379,15 @@ def regimen_from_table(table, *, targets: Mapping | None = None) -> Regimen:
     Columns (case-insensitive): ``TIME``, ``AMT``, ``CMT`` (a compartment name, or a number
     mapped by ``targets={1: "depot", 2: "centr"}``); optional ``RATE`` (0 or missing: a
     bolus; > 0: an infusion of AMT at that rate), ``DUR`` (an infusion of AMT over DUR),
-    ``ADDL`` and ``II`` (additional doses every II), ``EVID`` (rows with EVID 1 are doses;
-    0 and 2 are not) and ``MDV``. Rows with AMT missing or 0 are not doses. Other columns
-    (``DV``, covariates) are not read.
+    ``ADDL`` and ``II`` (additional doses every II), ``SS`` (1: the dose at steady state,
+    the state replaced; 2: its steady state added; needs II), ``EVID`` (1 is a dose; 0 and
+    2 are not; 3 a reset; 4 a reset and a dose) and ``MDV``. Rows with AMT missing or 0 are
+    not doses. Other columns (``DV``, covariates) are not read.
 
-    Not supported, so refused rather than read differently: resets (EVID 3 or 4), steady
-    state (SS other than 0), several subjects (ID with more than one value: one regimen per
-    subject), a fractional ADDL, and both RATE and DUR on one row."""
+    Not supported, so refused rather than read differently: a rate modelled in the model
+    (RATE -1 or -2), SS with II 0 (a constant infusion at steady state), SS on a row that is
+    not a dose, several subjects (ID with more than one value: one regimen per subject), a
+    fractional ADDL, and both RATE and DUR on one row."""
     cols = _columns(table)
     need = {"TIME", "AMT", "CMT"} - set(cols)
     if need:
@@ -252,20 +402,21 @@ def regimen_from_table(table, *, targets: Mapping | None = None) -> Regimen:
     for i in range(nrow):
         row = {k: v[i] for k, v in cols.items()}
         evid = _cell(row.get("EVID"))
+        if evid is not None and evid not in (0, 1, 2, 3, 4):
+            raise ValueError(f"Row {i}: EVID {evid:g} is not one of 0, 1, 2, 3 and 4.")
         if evid in (3, 4):
-            raise ValueError(
-                f"Row {i}: EVID {evid:g} (a reset) is not supported; start a new scenario instead."
-            )
-        ss = _cell(row.get("SS"))
-        if ss:
-            raise ValueError(
-                f"Row {i}: SS {ss:g} (steady state) is not supported; give the doses that lead "
-                "to it (ADDL and II), or start from a pre-run state."
-            )
+            out = out + reset(at=float(row["TIME"]))
+        ss = _cell(row.get("SS")) or 0
+        if ss not in (0, 1, 2):
+            raise ValueError(f"Row {i}: SS {ss:g} is not 0, 1 or 2.")
         amt = _cell(row.get("AMT"))
-        if amt is None or amt == 0:
-            continue
-        if evid is not None and evid != 1:
+        dose = amt is not None and amt != 0 and evid in (None, 1, 4)
+        if ss and not dose:
+            raise ValueError(
+                f"Row {i}: SS {ss:g} on a row that is not a dose (AMT missing or 0, or an "
+                "EVID other than 1 and 4); a steady state needs the dose it repeats."
+            )
+        if not dose:
             continue
         cmt = row["CMT"]
         if isinstance(cmt, str) and not cmt.strip().lstrip("-").isdigit():
@@ -284,7 +435,11 @@ def regimen_from_table(table, *, targets: Mapping | None = None) -> Regimen:
             raise ValueError(f"Row {i}: ADDL {addl:g} needs II > 0.")
         if addl != int(addl) or addl < 0:
             raise ValueError(f"Row {i}: ADDL must be a whole number >= 0, not {addl:g}.")
-        starts = [t + k * ii for k in range(int(addl) + 1)]
+        if ss and not ii > 0:
+            raise ValueError(
+                f"Row {i}: SS {ss:g} needs II > 0 (SS with II 0, a constant infusion at "
+                "steady state, is not supported)."
+            )
         rate, dur = _cell(row.get("RATE")), _cell(row.get("DUR"))
         if rate is not None and rate < 0:
             raise ValueError(
@@ -293,12 +448,17 @@ def regimen_from_table(table, *, targets: Mapping | None = None) -> Regimen:
             )
         if rate and dur:
             raise ValueError(f"Row {i}: give RATE or DUR, not both (RATE {rate:g}, DUR {dur:g}).")
-        if rate:
-            out = out + infusion(target, amount=amt, rate=rate, times=starts)
-        elif dur:
-            out = out + infusion(target, amount=amt, duration=dur, times=starts)
+        steady = {0: None, 1: True, 2: "add"}[int(ss)]
+        if steady is not None:  # the dose and ADDL more, every II, the first at steady state
+            rep = {"start": t, "every": ii, "n": int(addl) + 1, "steady": steady}
         else:
-            out = out + bolus(target, amt, times=starts)
+            rep = {"times": [t + k * ii for k in range(int(addl) + 1)]}
+        if rate:
+            out = out + infusion(target, amount=amt, rate=rate, **rep)
+        elif dur:
+            out = out + infusion(target, amount=amt, duration=dur, **rep)
+        else:
+            out = out + bolus(target, amt, **rep)
     return out
 
 

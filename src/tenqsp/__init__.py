@@ -63,11 +63,13 @@ from .regimen import (  # noqa: E402
     Bolus,
     Infusion,
     Regimen,
+    Reset,
     before,
     bolus,
     infusion,
     regimen_from_table,
     regimens_from_table,
+    reset,
 )
 from .series import series  # noqa: E402
 from .simulate import Scenario, SimResult, Simulator  # noqa: E402
@@ -83,6 +85,7 @@ __all__ = [
     "Bolus",
     "Infusion",
     "Regimen",
+    "Reset",
     "Scenario",
     "BatchResult",
     "Grid",
@@ -96,6 +99,7 @@ __all__ = [
     "infusion",
     "regimen_from_table",
     "regimens_from_table",
+    "reset",
     "series",
     "abs",
     "acos",

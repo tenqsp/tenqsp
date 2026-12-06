@@ -234,6 +234,16 @@ def solve(
         or ``"both"`` (two rows, before then after; ``sol.times`` repeats the time). A time
         in ``times`` given as ``tq.before(12)`` is read before the doses whatever this is.
     """
+    from tenqsp.steady import has_cuts
+
+    if has_cuts(regimen):  # resets or steady-state doses: the run in pieces (``steady``)
+        from tenqsp import steady
+
+        return steady.solve(
+            solve, cm, t_span, times=times, params=params, theta=theta, method=method,
+            rtol=rtol, atol=atol, max_step=max_step, ledger=ledger, regimen=regimen,
+            initial=initial, max_steps=max_steps, at_dose=at_dose,
+        )  # fmt: skip
     if method not in METHODS:
         hint = (
             " LSODA is not offered (it can stall silently on stiff models)."
