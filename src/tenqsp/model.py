@@ -1722,17 +1722,19 @@ class Model:
         Raises ``ModelError`` if there are errors, unless ``raise_on_error=False``."""
         return validate(self.to_ir(), raise_on_error=raise_on_error)
 
-    def compile(self):
+    def compile(self, *, linear_series=()):
         """Compile the model to JAX functions (validates first). Builds are shared by models with
         the same structure, so calling it again, solving again, or changing only parameter
         values or dose times does not recompile."""
         from tenqsp.compile import build
 
         ir = self.to_ir()
-        key = ir.content_hash()
-        cached = self.__dict__.get("_compiled")
+        linear_series = tuple(sorted(linear_series))
+        key = (ir.content_hash(), linear_series)
+        builds = self.__dict__.setdefault("_compiled_by", {})
+        cached = builds.get(linear_series)
         if cached is None or cached[0] != key:
-            cached = self.__dict__["_compiled"] = (key, build(ir))
+            cached = builds[linear_series] = (key, build(ir, linear_series))
         return cached[1]
 
     def solve(self, t_span, *, backend: str = "scipy", **options):
@@ -1744,12 +1746,15 @@ class Model:
         ``max_step``, ``regimen`` (a ``Regimen`` replacing the model's doses);
         see ``solve``.
         """
+        from tenqsp.series import linear_names
+
+        cm = self.compile(linear_series=linear_names([options.get("params")]))
         if backend == "scipy":
-            return self.compile().solve(t_span, **options)
+            return cm.solve(t_span, **options)
         if backend == "jax":
             from tenqsp.backends.jax_backend import solve
 
-            return solve(self.compile(), t_span, **options)
+            return solve(cm, t_span, **options)
         raise ValueError(f"backend must be 'scipy' or 'jax', not {backend!r}.")
 
     def simulator(self, outputs=None, **options):

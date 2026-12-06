@@ -103,15 +103,16 @@ MAX_BUILDS = 8  # model structures whose builds are kept (least recently used dr
 _BUILDS: OrderedDict[str, CompiledModel] = OrderedDict()
 
 
-def build(ir: ModelIR) -> CompiledModel:
+def build(ir: ModelIR, linear_series: tuple[str, ...] = ()) -> CompiledModel:
     """The compiled model for ``ir``. Models with the same structure (same equations, axes,
     cells, number of doses; ``ModelIR.structure_hash``) share one build whatever their
     parameter values and dose times, so a value change never recompiles, even
     across model objects (e.g. ``tq.load`` of one file with different ``params=``)."""
-    key = ir.structure_hash()
+    linear_series = tuple(sorted(linear_series))
+    key = (ir.structure_hash(), linear_series)
     base = _BUILDS.get(key)
     if base is None:
-        base = _BUILDS[key] = CompiledModel(ir)
+        base = _BUILDS[key] = CompiledModel(ir, linear_series=linear_series)
         while len(_BUILDS) > MAX_BUILDS:
             _BUILDS.popitem(last=False)
         return base
@@ -345,10 +346,17 @@ class CompiledModel:
     """A model compiled to JAX functions. Build with ``model.compile()`` or
     ``CompiledModel(ir)``; solve with ``solve``."""
 
-    def __init__(self, ir: ModelIR):
+    def __init__(self, ir: ModelIR, *, linear_series: tuple[str, ...] = ()):
         _validate(ir)
         self.ir = ir
         self.plan = plan = Plan.of(ir)
+        # parameters given over time as straight lines (tq.series(..., "linear")): each read
+        # as value + slope * (t - from), slope and from in theta slots after the floors
+        scalar = {p.name for p in ir.params if p.over is None}
+        bad = [nm for nm in linear_series if nm not in scalar]
+        if bad:
+            raise ValueError(f"linear_series names no scalar parameter: {bad}.")
+        self.linear_series = tuple(sorted(linear_series))
         self.layout = StateLayout.of(ir, plan.frame.sizes)
         self.params = plan.params
         self.geom = jax.tree_util.tree_map(jnp.asarray, geometry(ir))
@@ -401,6 +409,10 @@ class CompiledModel:
         self._event_values = jax.jit(self._event_values_impl)
         self._event_scales = jax.jit(self._event_scales_impl)
         self._event_jump = jax.jit(self._event_jump_impl, static_argnums=0)
+        first = self.params.size + (self.plan.switch_slot is not None) + len(self._floors)
+        self.plan.series_slots = {
+            nm: (first + 2 * j, first + 2 * j + 1) for j, nm in enumerate(self.linear_series)
+        }
 
     # ------------------------------------------------------------------ public functions
     @property
@@ -412,7 +424,12 @@ class CompiledModel:
         """Length of theta: the parameters, plus one slot for the segment time of conditions
         on time when the model has any (ADR 0006), plus one per group that can be floored
         (whether the solver has it floored, ADR 0005)."""
-        return self.params.size + (self.plan.switch_slot is not None) + len(self._floors)
+        return (
+            self.params.size
+            + (self.plan.switch_slot is not None)
+            + len(self._floors)
+            + 2 * len(getattr(self, "linear_series", ()))
+        )
 
     @property
     def floor_slots(self) -> list[int]:
@@ -422,6 +439,34 @@ class CompiledModel:
         parsed."""
         first = self.params.size + (self.plan.switch_slot is not None)
         return [first + j for j in range(len(self._floors))]
+
+    @property
+    def read_once(self) -> dict[str, str]:
+        """Parameters read once per run, not at each time (``{name: what reads it}``): they
+        cannot be given over time (``tq.series``)."""
+        if "read_once" in self._lazy:
+            return self._lazy["read_once"]
+        found: dict[str, str] = {}
+
+        def note(e, what):
+            if not isinstance(e, sp.Basic):
+                return
+            for sym in self._expand(e).free_symbols:
+                if self.plan.tables.kind.get(sym.name) == "parameter":
+                    found.setdefault(sym.name, what)
+
+        for name, e in self.sizes.items():
+            note(e, f"the size or volume of '{name}'")
+        for part in self.dose_parts:
+            note(part[3], f"a dose into '{part[0]}'")
+        for _, e, target in self.lag_exprs:
+            note(e, f"the lag of '{target}'")
+        for _, e, target in self.bioavailability_exprs:
+            note(e, f"the bioavailability of '{target}'")
+        for a, _ in self.switch_roots:
+            note(a, f"the condition on time '{a}' (its switch times are solved for in advance)")
+        self._lazy["read_once"] = found
+        return found
 
     def _with_slot(self, th: np.ndarray) -> np.ndarray:
         extra = self.n_theta - self.params.size

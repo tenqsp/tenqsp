@@ -137,7 +137,7 @@ def build_ledger(
     rates: dict[str, dict[str, np.ndarray]] = {n: {} for n in cm.layout.names}
     kinds: dict[str, dict[str, str]] = {n: {} for n in cm.layout.names}
     if cm.ledger_entries:
-        if path is not None and len(path) > 1:
+        if path is not None and (len(path) > 1 or getattr(path, "over_time", None)):
             from tenqsp.backends.scipy_backend import theta_rows
             from tenqsp.compile import _time
 

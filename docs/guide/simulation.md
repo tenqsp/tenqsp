@@ -151,6 +151,50 @@ print(tq.Scenario.load("q12h.json") == sc)              # True
 For a single run there is a shortcut, `m.simulate(sc)`, which is the same as
 `m.simulator()(sc)`.
 
+## Parameters over time: `tq.series`
+
+A covariate measured during a run, such as a body weight on several days, is an ordinary
+parameter in the model (`param WT=70`). A scenario, or `params=` in a call, gives its values
+over time with `tq.series(times, values)`, and every formula that reads it follows them:
+
+```python
+pk = tq.Model.from_text("""
+model pk
+param V=20, CL=1, WT=70
+observable conc = A/V
+d_t(A) = -CL*(WT/70)^0.75/V*A
+A(0) = 100
+""")
+wt = tq.series([0, 24, 48], [70, 60, 50])          # weighed on days 0, 1 and 2
+s = pk.solve((0, 72), times=[12, 24, 36, 72], params={"WT": wt})
+print(s["WT"])                                      # [60. 60. 50. 50.]
+print(s["conc"].round(3))                           # [2.93  1.717 1.077 0.266]
+
+sc_wt = tq.Scenario(times=[12, 24, 36, 72], params={"WT": wt})
+print(pk.simulator(outputs=["conc"])(sc_wt)["conc"].round(3))   # the same
+```
+
+Between the given times, `interpolate=` says which value holds:
+
+| `interpolate=` | Between two times | `WT` above at 12, 24, 36, 72 |
+|---|---|---|
+| `"next"` (default, as NONMEM) | the coming value: a value holds over the interval that ends at its time | 60, 60, 50, 50 |
+| `"previous"` (as Monolix) | the last value, carried forward | 70, 60, 60, 50 |
+| `"linear"` | a straight line between the two | 65, 60, 55, 50 |
+
+Before the first time the first value holds, after the last time the last. An output at a
+given time shows that point's own value for every convention (`wt.at(24)` is 60). The
+solver stops at each change, so a step is exact, not smoothed.
+
+The parameter is returned over time (`s["WT"]`), the ledger balances, simulator functions
+take it with exact derivatives with respect to the other parameters, a batch can mix
+scenarios with and without series, and a scenario with a series saves to JSON. A series is
+refused, with a message naming the reason, for a parameter that is read once per run (a
+compartment volume, a dose amount, a lag or bioavailability, a time in a condition on `t`),
+for one that an event sets, and for one with a value per cell of a field. The initial
+conditions read the value at the start time. The native backend and stacked batches do not
+take a series yet; use `backend="jax"` and the default batch.
+
 ## Many scenarios: `tq.grid` and `sim.batch`
 
 `tq.grid` makes every combination of the values given, as scenarios; `sim.batch` runs a list

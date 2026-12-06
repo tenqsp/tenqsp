@@ -594,7 +594,15 @@ class Evaluator:
                 return self.coords[n]
             return plan.frame.along(n, self.geom[n]["centers"])
         if what == "parameter":
-            return self.theta[plan.params.index[n].start]
+            value = self.theta[plan.params.index[n].start]
+            line = getattr(plan, "series_slots", {}).get(n)
+            if line is not None:  # given over time as a line: value + slope * (t - from)
+                slope, start = self.theta[line[0]], self.theta[line[1]]
+                t = jnp.asarray(self.t)
+                value = value + jnp.where(jnp.isnan(slope), 0.0, slope) * (
+                    t - jnp.where(jnp.isnan(start), t, start)
+                )
+            return value
         if what == "field":
             return self.fields[n] if self.face_axis is None else self._faces(self.fields[n])
         if what == "compartment":
