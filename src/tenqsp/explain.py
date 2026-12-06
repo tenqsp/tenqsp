@@ -322,11 +322,37 @@ def explain(ir: ModelIR) -> str:
                 how = f" (a density over {', '.join(free)} added to the field)"
             else:
                 how = ""
+            if d.duration is not None:
+                how += f", each infused over {d.duration}"
+            if d.steady is not None:
+                how += (
+                    f", the first at steady state (every {d.interval:g})"
+                    if d.steady == "replace"
+                    else f", the first with its steady state added (every {d.interval:g})"
+                )
             out.append(f"  {_label(d.target, d.where)}: {amounts} at t = {times}{how}")
-        out.append(
-            "  Each dose is added at once (a bolus) and the solver restarts there with a "
-            "fresh step size."
-        )
+        if any(d.duration is not None for d in ir.doses):
+            out.append(
+                "  Each dose is added at once (a bolus), or at a constant rate over its "
+                "duration (an infusion), and the solver restarts there with a fresh step size."
+            )
+        else:
+            out.append(
+                "  Each dose is added at once (a bolus) and the solver restarts there with a "
+                "fresh step size."
+            )
+    if ir.resets:
+        out.append("")
+        times = ", ".join(f"{t:g}" for r in ir.resets for t in r.times)
+        out.append(f"Resets: at t = {times} the state goes back to its starting values.")
+    if ir.durations or ir.rates:
+        out.append("")
+        out.append("Infusions set by the model (a regimen's infusions with duration='model' or")
+        out.append("rate='model'; the amount is kept)")
+        for x in ir.durations:
+            out.append(f"  into {x.target}: each lasts {x.value} (rate = amount / duration).")
+        for x in ir.rates:
+            out.append(f"  into {x.target}: each runs at {x.value} (duration = amount / rate).")
     if ir.lags or ir.bioavailabilities:
         out.append("")
         out.append("Lags and bioavailability (every dose into the place: the model's own and a")

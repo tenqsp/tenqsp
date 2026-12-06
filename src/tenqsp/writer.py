@@ -344,7 +344,18 @@ def to_text(ir: ModelIR) -> str:
         else:
             each = list(ds.amounts)
         amounts = each[0] if len(set(each)) == 1 else ", ".join(each)
+        if ds.duration is not None:
+            amounts += f" over {ds.duration}"
+        if ds.steady is not None:  # repeated every interval: written as such
+            times = f"{_num(ds.times[0])} to {_num(ds.times[-1])} every {_num(ds.interval)}"
+            amounts += " steady" + (" add" if ds.steady == "add" else "")
         out.append(f"dose {ds.target}{_where(ds.where)} at t={times}: {amounts}")
+    for r in ir.resets:
+        out.append(f"reset at t={', '.join(_num(t) for t in r.times)}")
+    for x in ir.durations:
+        out.append(f"duration {x.target} = {x.value}")
+    for x in ir.rates:
+        out.append(f"rate {x.target} = {x.value}")
     for x in ir.lags:
         out.append(f"lag {x.target} = {x.value}")
     for x in ir.bioavailabilities:

@@ -62,6 +62,13 @@ written out. Several `dose` lines into the same place add up.
 | `dose C[organ=gut] at t=0: 100` | `m.dose(C.at(organ="gut"), ...)` | one element of a field over categories |
 | `dose G at t=0: 100*point(z, at=0)` | `amounts=100, shape=tq.point(z, at=0)` | into a field over continuous axes: an amount and where it goes |
 | `dose B at t=0: density(1e6*exp(-z))` | `density=1e6*tq.exp(-z)` | a density added to the field |
+| `dose centr at t=0 to 72 every 12: 100 over 2` | `amounts=100, duration=2` | infusions: each amount over 2 time units |
+| `dose centr at t=0: 100 over D1` | `duration="D1"` | an infusion whose duration is a formula of parameters |
+| `dose depot at t=0 to 144 every 12: 100 steady` | `steady=True` | the first dose at steady state (NONMEM's SS=1); `steady add` for SS=2 |
+| `reset at t=48` | `m.reset(times=[48])` | the state back to its starting values (EVID 3) |
+
+The last three are explained under [infusions](#infusions-in-the-model-file) and
+[steady-state doses and resets](#steady-state-doses-and-resets).
 
 ### Into one element of a field
 
@@ -162,6 +169,38 @@ print(sol["total"][0])                    # 1e6: exactly the amount
 A bare number into such a field (`dose N at t=0: 1e6`) is refused, with a message
 suggesting `1e6*point(a, at=0)` or `density(1e6)`: TenQSP never guesses where a dose goes.
 
+### Infusions in the model file
+
+`over` makes each dose of a line an infusion of its amount over that duration, from its
+time. The duration is a number, or a formula of parameters read once per run; with a
+formula the infusion's end moves when the parameter changes, and derivatives follow it
+([Gradients and sensitivities](gradients.md)). With a one-compartment model the amount
+during an infusion of A over D is (A/D)/k·(1 - e^{-kt}):
+
+```python
+inf_model = tq.Model.from_text("""
+model inf
+param CL=2, V=10, D1=4
+d_t(centr) = -CL/V*centr
+dose centr at t=0: 100 over D1
+observable conc = centr/V
+""")
+s_inf = inf_model.solve((0, 12), times=[2, 4, 8])
+k = 0.2
+assert np.isclose(s_inf["centr"][0], 100 / 4 / k * (1 - np.exp(-2 * k)), rtol=1e-5)
+print(s_inf.infusions)                    # [(0.0, 4.0, 'centr', 25.0)]
+print(inf_model.to_text().splitlines()[-2])   # dose centr at t=0: 100 over D1
+```
+
+`steady` and `steady add` after the amount give the first dose of a repeated line at steady
+state, and `reset at t=…` resets the state, as the regimen forms do
+([below](#steady-state-doses-and-resets)). A model whose doses include an infusion, a dose
+at steady state or a reset runs its doses as a regimen built when it is run: the amounts
+are read at the run's parameter values. So in `sim.function` a parameter that sets one of
+those amounts cannot be in `wrt` (give the doses as a regimen and differentiate
+`"dose 1 amount"` instead), and a dose into a field over continuous axes must then be an
+amount with a shape, not a density. `m.to_text()` writes all of them back.
+
 ## Regimens given at simulation
 
 To compare dosing schemes without editing the model, build a **regimen** and pass it to a
@@ -248,7 +287,7 @@ hours. The observation row (EVID 0) is skipped.
 |---|---|
 | `TIME`, `AMT` | when, and how much; rows with AMT missing or 0 are not doses |
 | `CMT` | a place name, or a number mapped by `targets={1: "depot", ...}` |
-| `RATE` | 0 or missing: a bolus; above 0: an infusion of AMT at that rate |
+| `RATE` | 0 or missing: a bolus; above 0: an infusion of AMT at that rate; -1: its rate set by the model, -2: its duration ([below](#infusions-whose-duration-or-rate-the-model-sets)) |
 | `DUR` | an infusion of AMT over DUR (give RATE or DUR, not both) |
 | `ADDL`, `II` | ADDL more doses, every II |
 | `SS` | 1: the dose at steady state, the state replaced; 2: its steady state added; both need II ([below](#steady-state-doses-and-resets)) |
@@ -256,8 +295,8 @@ hours. The observation row (EVID 0) is skipped.
 
 Column names are case-insensitive, and `.` or an empty cell counts as missing. Other columns
 (`DV`, covariates) are not read. Some records are refused with a message rather than read
-differently from NONMEM: a rate modelled in the model (RATE = -1 or -2), SS with II = 0 (a
-constant infusion at steady state), SS on a row that is not a dose, and a table with several
+differently from NONMEM: a RATE below 0 other than -1 and -2, RATE -1 or -2 with a DUR, SS
+with II = 0 (a constant infusion at steady state), SS on a row that is not a dose, and a table with several
 subjects (read it with `tq.regimens_from_table`, below).
 
 A table with several subjects gives one regimen per subject with `tq.regimens_from_table`,
@@ -369,6 +408,62 @@ More about lags and F:
     ```
 
     arrives as 20 into `C[phage=a]` and 5 into `C[phage=b]`. A lag is one number per place.
+
+## Infusions whose duration or rate the model sets
+
+In NONMEM a dose record with RATE = -2 takes its duration from the model (`D1`), and one
+with RATE = -1 its rate (`R1`). In TenQSP the model says it with a line per place, and the
+regimen asks for it with `"model"`:
+
+```tq
+duration centr = D1              # an infusion with duration="model" lasts D1 (RATE -2)
+rate centr = R1                  # one with rate="model" runs at R1 (RATE -1)
+```
+
+```python
+pk_rates = tq.Model.from_text("""
+model pk_rates
+param CL=2, V=10, D1=4, R1=20
+d_t(centr) = -CL/V*centr
+duration centr = D1
+rate centr = R1
+observable conc = centr/V
+""")
+by_duration = tq.infusion("centr", amount=100, duration="model")   # 100 over D1: 25 per hour
+by_rate = tq.infusion("centr", amount=100, rate="model", start=1)  # 100 at R1: 5 hours
+print(pk_rates.solve((0, 12), regimen=by_duration).infusions)      # [(0.0, 4.0, 'centr', 25.0)]
+print(pk_rates.solve((0, 12), regimen=by_rate).infusions)          # [(1.0, 6.0, 'centr', 20.0)]
+```
+
+In Python, `m.infusion_duration(centr, "D1")` and `m.infusion_rate(centr, "R1")`. The
+rules:
+
+- The amount is the regimen's; with `duration="model"` the rate is amount ÷ duration, with
+  `rate="model"` the duration is amount ÷ rate. Give `amount=` and nothing else of rate and
+  duration.
+- `D1` and `R1` are formulas of parameters, > 0, read once per run (as a lag: they cannot
+  be given over time). The infusion's end moves when they change, as a lag moves a dose, and
+  derivatives follow it, forward and reverse. With respect to the infusion itself, `wrt`
+  takes its amount and start (`"infusion 1 amount"`); its rate and duration follow from the
+  model.
+- Lags and bioavailabilities apply as to any infusion: the whole infusion is shifted, and
+  its rate scaled by F.
+- At steady state (`steady=True`), the dosing interval must be at least the duration the
+  model gives (plus a lag); it is checked at the run's values.
+- `"model"` into a place with no such line is an error naming the line to add.
+- In a dose table, RATE = -1 and -2 read as `rate="model"` and `duration="model"`.
+- The native backend and stacked batches refuse these infusions with the reason.
+
+Here the concentration's derivative with respect to D1, 2 hours into the infusion (during
+it, the rate falls as D1 grows):
+
+```python
+import jax
+
+f_d1 = pk_rates.simulator(outputs=["conc"]).function(
+    tq.Scenario(regimen=by_duration, times=[2.0]), wrt=["D1"])
+print(jax.jacfwd(lambda x: f_d1(x)["conc"])(f_d1.x0))     # [[-1.0303]]: -(100/D1²)/k·(1 - e^{-2k})/V
+```
 
 ## Before or after a dose: `at_dose` and `tq.before`
 
@@ -485,10 +580,14 @@ The rules:
 - **The ledger** books what a reset or a steady state changes under `reset` and
   `steady state`, so the books still close.
 - **Refused**, with the reason: `steady=` without `every=`; an infusion longer than its
-  interval, or a lag (plus the infusion's duration) longer than it; two steady doses at one
+  interval (with `duration="model"` or `rate="model"`, at the duration the model gives), or
+  a lag (plus the infusion's duration) longer than it; two steady doses at one
   time with different intervals; a model with [events](events.md) (the cycles would have to
   replay them); a parameter given over time (`tq.series`) that changes within the first
   interval.
+
+In a model file the same doses are written `dose A at t=0 to 24 every 12: 100 steady` (or
+`steady add`) and `reset at t=24`.
 
 In a dose table, SS=1 or 2 with II reads as `steady=True` or `"add"` with `every=II` (and
 ADDL more doses), EVID 3 as a reset, and EVID 4 as a reset and the dose:

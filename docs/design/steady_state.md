@@ -6,7 +6,8 @@ SPDX-License-Identifier: Apache-2.0
 
 Status: API approved 2026-12-06; phase 1 built (2026-12-06): steady state and resets in
 regimens, tables, the scipy and JAX solves, batches and simulator functions with forward
-derivatives. Phases 2 and 3 to come.
+derivatives. Phase 2 built (2026-12-06): model-set durations and rates, infusions, steady
+state and resets in model files, `m.to_text()`, RATE -1/-2 in tables. Phase 3 to come.
 
 ## API
 
@@ -123,10 +124,47 @@ parameter, as a lag moves a dose (`arrive` in `jax_backend`), with derivatives.
   derivatives, `backend="native"`, `batch="stacked"`, `pre_run(until="steady")` with such a
   regimen.
 
+## As built (phase 2)
+
+- **Model description (0.14).** `DurationSpec` / `RateSpec` (`durations`, `rates`: place
+  and formula, like `LagSpec`); `DoseSpec` gains `duration` (text: a number or a formula),
+  `steady` and `interval` (the first time's dose at steady state); `ResetSpec(times)`
+  (`resets`). Python: `m.infusion_duration`, `m.infusion_rate`, `m.dose(duration=,
+  steady=)` (`steady=(mode, interval)` for one time; otherwise the times' even spacing),
+  `m.reset(times=)`. The notation reads `duration X = f`, `rate X = f`, `reset at t=…` and
+  the suffixes `over f`, `steady`, `steady add` on a dose line (`steady` only with `to …
+  every …`); the writer writes them back, a steady line always as `t0 to tN every I`.
+  Validation: durations and rates parameters only, one number, > 0 (also on the values a
+  run uses); `over` only into a compartment or one element.
+- **Regimen.** `Infusion` gains `model` ("duration" or "rate"), `total` (the amount) and
+  `formula` (a dose line's `over D1`; internal); `duration` and `rate` are then None and
+  `stop` raises (known only at run time). `to_list` omits duration and rate for them.
+- **Compiled model.** `rate_exprs`: one formula per `duration`/`rate` place and per distinct
+  `over` formula, `rate_kinds` (1 duration, 2 rate), `rate_values(theta)` (checked > 0),
+  `infusion_numbers(f, values) -> (duration, rate, formula index)` (the clear error for
+  "model" without a line), and `model_regimen(theta)`: the model's doses as a regimen when
+  they include an infusion, a steady dose or a reset (`doses_as_regimen`), amounts at
+  `theta`. `steady.regimen_to_run` applies it at the top of both backends' `solve` and in
+  `jax_backend._prepare`; `sim.function` converts such scenarios first (refusing a `wrt`
+  parameter that a dose amount uses, since the amount is then a number); pre-runs convert
+  and use numbers (`steady.numeric_infusions`).
+- **Host solves** take each model-set infusion's numbers at the run's theta (start + duration,
+  rate x share). `make_plan` checks steady-state infusions with the model's duration.
+- **JAX.** `_prepare` adds `i_formula` (the formula index per infusion slot, -1 none) and
+  `i_share` when the model has any such formula. `arrive` (program, replay) takes the
+  formula's value at theta: duration: stop = start + D, rate = amount / D; rate: rate = R x
+  share, stop = start + amount / (R x share), amount = rate x (stop - start) as given (so
+  `wrt` on the amount and start still works). The program's jvp of its inputs carries the
+  moving stop, so forward, steered and replayed (reverse) derivatives follow, as for a lag;
+  a value not > 0 sets `BAD_ARRIVAL`. Pieced runs (steady state) use the same inputs. `wrt`
+  on a model-set infusion's rate or duration is refused.
+- **Refused:** `batch="stacked"` and `backend="native"` when a scenario has such an
+  infusion (the native program and the stacked program do not carry `i_formula`).
+
 ## Phases
 
 1. Steady state and resets: regimens, tables, scipy and JAX solves, simulator functions with
    forward derivatives, batches. **Done.**
 2. Model-set rates and duration; infusions, `steady` and `reset` in model files
-   (`m.to_text()` round trip).
+   (`m.to_text()` round trip). **Done.**
 3. A steady-state section in Tutorial 14; reverse derivatives (not in phase 1).

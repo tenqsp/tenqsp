@@ -109,6 +109,10 @@ Reading it:
 | | `dose C[organ=gut, sub=vascular] at t=0: 100` (every axis fixed) | `m.dose(C.at(...), ...)` |
 | | `dose G at t=0, 12: 100*point(g, at=0)` (into a field over continuous axes: an amount times a shape, as `G(0) = …`; categorical axes fixed) | `m.dose(G, times=[0, 12], amounts=100, shape=tq.point(g, at=0))` |
 | | `dose B at t=0: density(1e6*exp(-z))` (a density added to the field; a bare number is refused: say where it goes) | `m.dose(B, times=[0], density=1e6*tq.exp(-z))` |
+| | `dose centr at t=0 to 72 every 12: 100 over 2` (infusions; the duration may be a formula of parameters, `over D1`) | `m.dose(centr, times=[...], amounts=100, duration=2)` |
+| | `dose depot at t=0 to 144 every 12: 100 steady` (the first dose at steady state, NONMEM's SS=1; `steady add` for SS=2) | `m.dose(depot, times=[...], amounts=100, steady=True)` |
+| reset (NONMEM's EVID 3) | `reset at t=48`: the state back to its starting values | `m.reset(times=[48])` |
+| infusion set by the model (RATE -2, -1) | `duration centr = D1`, `rate centr = R1`: for a regimen's `tq.infusion(..., duration="model")` or `rate="model"` | `m.infusion_duration(centr, "D1")`, `m.infusion_rate(centr, "R1")` |
 | lag time (NONMEM's ALAG) | `lag depot = tlag`: every dose into `depot` arrives `tlag` later (an infusion is shifted whole) | `m.lag(depot, "tlag")` |
 | bioavailability (NONMEM's F) | `bioavailability depot = F`: only the fraction `F` of each dose arrives (bolus amounts and infusion rates scaled) | `m.bioavailability(depot, "F")` |
 | output | `observable phage = P` / `observable C_liver = C[organ=liver, sub=vascular]` | `m.observable(...)` |

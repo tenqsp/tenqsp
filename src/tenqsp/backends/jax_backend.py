@@ -131,8 +131,9 @@ def solve(
     ``solve``, plus ``max_steps`` (per segment). There is
     no Radau fallback inside JAX: a failure raises ``SolverError`` naming where, and
     suggesting ``backend="scipy"``."""
-    from tenqsp.steady import has_cuts
+    from tenqsp.steady import has_cuts, regimen_to_run
 
+    regimen = regimen_to_run(cm, regimen, params, theta, t_span)
     if has_cuts(regimen):  # resets or steady-state doses: the run in pieces (``steady``)
         from tenqsp import steady
 
@@ -284,6 +285,9 @@ def _prepare(
     number per state; NaN: the model's own initial value), or None."""
     if method != "BDF":
         raise ValueError(f"The JAX backend has method 'BDF' only, not {method!r}.")
+    from tenqsp.steady import regimen_to_run
+
+    regimen = regimen_to_run(cm, regimen, params, theta, t_span)
     if regimen is not None and regimen.cuts:  # solve and sim.function cut such a run first
         raise ValueError(
             "A regimen with steady-state doses or resets runs in pieces: use m.solve, a "
@@ -329,7 +333,7 @@ def _prepare(
     # doses: (time, index) on the host; amounts may be formulas of theta (the model's doses)
     # a regimen's dose into a field is spread over cells: one slot per cell, with its share
     # (b_event, b_share: which bolus of the regimen each slot comes from, and its fraction)
-    b_event = b_share = i_event = i_share = None
+    b_event = b_share = i_event = i_share = i_formula = None
     if regimen is None:
         b_time = np.array([td for td, _ in cm.dose_schedule], dtype=np.float64)
         b_index = np.array(cm.dose_index, dtype=np.int64)
@@ -355,9 +359,17 @@ def _prepare(
                 *cm.event_cells(f.target, f.where, f.shape, th, "infusion"), strict=True
             )
         ]
-        infusions = [(f.start, f.stop, c, f.rate * w, f.target) for _, f, c, w in slots_i]
+        # an infusion whose duration or rate the model sets: its numbers at theta here, and
+        # the formula's place (i_formula; -1: none), from which the program moves its end
+        values = cm.rate_values(th) if regimen.infusions else None
+        numbers = [cm.infusion_numbers(f, values) for f in regimen.infusions]
+        infusions = [
+            (f.start, f.start + numbers[k][0], c, numbers[k][1] * w, f.target)
+            for k, f, c, w in slots_i
+        ]
         i_event = np.array([k for k, _, _, _ in slots_i], dtype=np.int64)
         i_share = np.array([w for _, _, _, w in slots_i], dtype=np.float64)
+        i_formula = np.array([numbers[k][2] for k, _, _, _ in slots_i], dtype=np.int64)
     for td, tg in zip(b_time, b_target, strict=True):
         if td < t0:
             raise ValueError(f"A dose into '{tg}' at t = {td:g} is before the start t = {t0:g}.")
@@ -394,6 +406,11 @@ def _prepare(
     )
     if out_before.any():  # (none: the program as without, no new compile)
         args["before"] = jnp.asarray(pad(out_before, T, False).astype(bool))
+    if cm.rate_exprs:  # infusion durations or rates the model may set: per slot (-1: none)
+        f_ = i_formula if i_formula is not None else np.zeros(0, dtype=np.int64)
+        w_ = i_share if i_share is not None else np.zeros(0)
+        args["i_formula"] = jnp.asarray(pad(f_, M, -1).astype(np.int64))
+        args["i_share"] = jnp.asarray(pad(w_, M, 0.0))
     if over_time:
         args.update(series_args(over_time, getattr(cm.plan, "series_slots", {})))
     y_initial = np.asarray(cm.initial_state(th), dtype=np.float64)
@@ -528,7 +545,10 @@ def _check(cm, out, run) -> list:
             "backend='scipy' for this run."
         )
     if status == BAD_ARRIVAL:
-        raise SolverError("A lag or bioavailability is below 0 or not finite.")
+        raise SolverError(
+            "A lag or bioavailability is below 0 or not finite, or an infusion duration or "
+            "rate set by the model is not above 0."
+        )
     if status == ENDLESS_EVENTS:
         raise SolverError(
             f"Events trigger each other endlessly at t = {float(out['t']):g} (more than "
@@ -595,18 +615,42 @@ EXTINCTION_RECORDS = 256  # extinctions recorded per run (time, group, amounts r
 NO_STEP = 2**62  # "first step" of an unused segment row: after every step, so sorted
 
 
-def arrive(cm, theta, geom, measure, b_time, b_index, b_amount, i_start, i_stop, i_index, i_rate):
+def arrive(
+    cm, theta, geom, measure, b_time, b_index, b_amount, i_start, i_stop, i_index, i_rate,
+    i_formula=None, i_share=None,
+):  # fmt: skip
     """Doses as they arrive (``m.lag``, ``m.bioavailability``): bolus times and infusion
     starts and stops shifted by the lag of their place, amounts and rates scaled by its
     bioavailability, as rises of the state's value; and whether any lag or bioavailability
-    is below 0 or not finite. Shared by the program and the replay."""
+    (or infusion duration or rate set by the model) is below 0 or not finite. Shared by the
+    program and the replay.
+
+    An infusion whose duration (or rate) the model sets (``i_formula``: the place of its
+    formula in ``cm.rate_exprs``, -1 for none) keeps its amount (rate x duration as given)
+    and takes the formula's value at ``theta``: its end moves with the parameter, as a lag
+    moves it (``i_share``: its slot's share of the amount, for a rate)."""
     lag, frac = cm._arrival_impl(theta, geom)
+    bad_rates = False
+    if i_formula is not None and cm.rate_exprs:
+        values = cm._rates_impl(theta, geom)
+        used = i_formula >= 0
+        j = jnp.where(used, i_formula, 0)
+        v = values[j]
+        is_rate = jnp.asarray(cm.rate_kinds)[j] == 2
+        v_ok = jnp.where(used & (v > 0), v, 1.0)  # safe divisors (NaN-free derivatives)
+        share = jnp.where(used & (i_share > 0), i_share, 1.0)
+        amount = i_rate * jnp.where(used, i_stop - i_start, 0.0)
+        rate_new = jnp.where(is_rate, v_ok * share, amount / v_ok)
+        dur_new = jnp.where(is_rate, amount / (v_ok * share), v_ok)
+        i_stop = jnp.where(used, i_start + dur_new, i_stop)
+        i_rate = jnp.where(used, rate_new, i_rate)
+        bad_rates = jnp.any(used & ~(jnp.isfinite(v) & (v > 0)))
     b_time = b_time + lag[b_index]
     i_start, i_stop = i_start + lag[i_index], i_stop + lag[i_index]
     rise = b_amount * frac[b_index] / measure[b_index]
     i_rise = i_rate * frac[i_index] / measure[i_index]
     bad = ~jnp.all(jnp.isfinite(lag) & (lag >= 0) & jnp.isfinite(frac) & (frac >= 0))
-    return b_time, i_start, i_stop, rise, i_rise, bad
+    return b_time, i_start, i_stop, rise, i_rise, bad | bad_rates
 
 
 def _program(
@@ -703,6 +747,8 @@ def _program(
         ser_idx=None,
         ser_kind=None,
         ser_line=None,
+        i_formula=None,
+        i_share=None,
     ):
         n_all = atol.shape[0]
         SER = ser_t is not None  # parameters given over time
@@ -716,7 +762,7 @@ def _program(
                 b_amount = jnp.zeros(k).at[: amounts.shape[0]].set(amounts)
             b_time, i_start, i_stop, rise, i_rise, bad = arrive(
                 cm, theta, geom, measure, b_time, b_index, b_amount, i_start, i_stop, i_index,
-                i_rate,
+                i_rate, i_formula, i_share,
             )  # fmt: skip
             y0 = cm._y0_impl(theta, geom)
             if y_st is not None:  # a given starting state (a pre-run's end, or a piece's

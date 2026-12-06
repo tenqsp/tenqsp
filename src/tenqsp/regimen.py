@@ -54,23 +54,62 @@ class Bolus:
 
 @dataclasses.dataclass(frozen=True)
 class Infusion:
-    """``rate`` (amount per time) into ``target`` from ``start`` for ``duration``."""
+    """``rate`` (amount per time) into ``target`` from ``start`` for ``duration``.
+
+    With ``model="duration"`` (NONMEM's RATE -2) or ``model="rate"`` (RATE -1), ``total``
+    is the amount and the model sets the duration (or the rate) when it is run: ``duration``
+    and ``rate`` are then None. ``formula`` (from a model's dose line ``: 100 over D1``):
+    the duration is this formula of parameters, not the place's ``duration``."""
 
     target: str
     start: float
-    duration: float
-    rate: float
+    duration: float | None
+    rate: float | None
     where: Where = ()
     shape: str | None = None  # into a field over continuous axes: how the rate is spread
     steady: str | None = None  # as for a bolus
     interval: float | None = None
+    model: str | None = None  # "duration" or "rate": set by the model when it is run
+    total: float | None = None  # the amount of an infusion whose duration or rate is set so
+    formula: str | None = None
 
     def __post_init__(self):
-        _check_event(self, start=self.start, duration=self.duration, rate=self.rate)
-        if not self.duration > 0:
-            raise ValueError(f"An infusion duration must be > 0, not {self.duration:g}.")
+        if self.model is None:
+            if self.total is not None or self.formula is not None:
+                raise ValueError(
+                    "An infusion's total and formula are given only with model='duration' "
+                    "or 'rate'."
+                )
+            _check_event(self, start=self.start, duration=self.duration, rate=self.rate)
+            if not self.duration > 0:
+                raise ValueError(f"An infusion duration must be > 0, not {self.duration:g}.")
+        else:
+            if self.model not in ("duration", "rate"):
+                raise ValueError(
+                    f"An infusion's model is 'duration' (RATE -2) or 'rate' (RATE -1), not "
+                    f"{self.model!r}."
+                )
+            if self.duration is not None or self.rate is not None:
+                raise ValueError(
+                    f"An infusion whose {self.model} the model sets gives its amount (total) "
+                    "only, not its duration or rate."
+                )
+            if self.formula is not None and (
+                self.model != "duration" or not isinstance(self.formula, str)
+            ):
+                raise ValueError("An infusion's formula is a duration (model='duration').")
+            _check_event(self, start=self.start, total=self.total)
+            if self.model == "rate" and not self.total > 0:
+                raise ValueError(
+                    "An infusion whose rate the model sets needs an amount > 0 (its duration "
+                    f"is amount / rate), not {self.total:g}."
+                )
         _check_steady(self)
-        if self.steady is not None and self.duration > self.interval * (1 + 1e-12):
+        if (
+            self.steady is not None
+            and self.model is None
+            and self.duration > self.interval * (1 + 1e-12)
+        ):
             raise ValueError(
                 f"An infusion at steady state lasts at most its interval: duration "
                 f"{self.duration:g} > interval {self.interval:g}."
@@ -82,11 +121,21 @@ class Infusion:
 
     @property
     def stop(self) -> float:
+        self._numbers("stop")
         return self.start + self.duration
 
     @property
     def amount(self) -> float:
+        if self.model is not None:
+            return self.total
         return self.rate * self.duration
+
+    def _numbers(self, what: str) -> None:
+        if self.model is not None:
+            raise ValueError(
+                f"The {what} of an infusion whose {self.model} the model sets is known only "
+                "when the model is run."
+            )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -175,6 +224,13 @@ class Regimen:
                 ss = f", its steady state added (every {e.interval:g})"
             if isinstance(e, Bolus):
                 lines.append(f"  bolus {e.amount:g} into {tgt} at t = {e.time:g}{ss}")
+            elif e.model is not None:
+                set_by = f"{e.model} set by the model"
+                if e.formula is not None:
+                    set_by = f"duration {e.formula}"
+                lines.append(
+                    f"  infusion of {e.total:g} into {tgt} from t = {e.start:g}, its {set_by}{ss}"
+                )
             else:
                 lines.append(
                     f"  infusion {e.rate:g}/time into {tgt} from t = {e.start:g} for "
@@ -192,9 +248,11 @@ class Regimen:
             d = dataclasses.asdict(e)
             d["kind"] = "bolus" if isinstance(e, Bolus) else "infusion"
             d["where"] = [list(p) for p in e.where]
-            for key in ("shape", "steady", "interval"):
-                if d[key] is None:
+            for key in ("shape", "steady", "interval", "model", "total", "formula"):
+                if key in d and d[key] is None:
                     del d[key]
+            if d.get("model") is not None:  # set by the model when it is run
+                del d["duration"], d["rate"]
             out.append(d)
         return out
 
@@ -208,6 +266,9 @@ class Regimen:
             if kind == "bolus":
                 events.append(Bolus(**d))
             elif kind == "infusion":
+                if d.get("model") is not None:
+                    d.setdefault("duration", None)
+                    d.setdefault("rate", None)
                 events.append(Infusion(**d))
             elif kind == "reset":
                 d.pop("where", None)
@@ -282,12 +343,53 @@ def infusion(
     ``start=0, every=24, n=5``, or ``times=[...]`` (the start of each). Into a field over
     continuous axes, ``shape`` spreads the rate as for ``bolus``. ``steady=True`` or
     ``"add"``: the first infusion at steady state, as for ``bolus`` (its duration at most
-    ``every``)."""
+    ``every``).
+
+    ``duration="model"`` (NONMEM's RATE -2): the amount is kept and the duration is the
+    target's ``duration`` in the model (``duration centr = D1``), read when it is run; the
+    rate is amount / duration. ``rate="model"`` (RATE -1): the rate is the target's
+    ``rate`` (``rate centr = R1``) and the duration amount / rate. Either way give
+    ``amount``; the infusion's end moves with the parameter, as a lag moves a dose."""
     name, where = _target(target)
     shape = _shape_text(shape)
     mode = _steady_mode(steady, times, every, "infusion")
     if mode and n is None:
         n = 1
+    set_by = [k for k, v in (("duration", duration), ("rate", rate)) if _is_model(v)]
+    if set_by:
+        other = rate if set_by == ["duration"] else duration
+        if len(set_by) == 2 or amount is None or other is not None:
+            raise ValueError(
+                f"An infusion with {set_by[0]}='model' takes amount= and nothing else of "
+                "rate, amount and duration: tq.infusion('centr', amount=100, "
+                f"{set_by[0]}='model')."
+            )
+        if times is None and every is None and n is None:
+            ts = [0.0 if start is None else _num(start, "infusion start")]
+        else:
+            ts = _times(times, start, every, n, "infusion")
+        total = _num(amount, "infusion amount")
+        return Regimen(
+            Infusion(
+                name,
+                t,
+                None,
+                None,
+                where,
+                shape,
+                *((mode, float(every)) if mode and k == 0 else (None, None)),
+                model=set_by[0],
+                total=total,
+            )  # fmt: skip
+            for k, t in enumerate(ts)
+        )
+    for what, v in (("duration", duration), ("rate", rate), ("amount", amount)):
+        if isinstance(v, str):
+            raise ValueError(
+                f"An infusion {what} is a number"
+                + ("" if what == "amount" else f" or 'model' (set by the model), not {v!r}.")
+                + (f", not {v!r}." if what == "amount" else "")
+            )
     three = (("rate", rate), ("amount", amount), ("duration", duration))
     given = [k for k, v in three if v is not None]
     if len(given) != 2:
@@ -328,6 +430,10 @@ def infusion(
         )  # fmt: skip
         for k, t in enumerate(ts)
     )
+
+
+def _is_model(v) -> bool:
+    return isinstance(v, str) and v == "model"
 
 
 def _steady_mode(steady, times, every, what: str) -> str | None:
@@ -384,10 +490,14 @@ def regimen_from_table(table, *, targets: Mapping | None = None) -> Regimen:
     2 are not; 3 a reset; 4 a reset and a dose) and ``MDV``. Rows with AMT missing or 0 are
     not doses. Other columns (``DV``, covariates) are not read.
 
-    Not supported, so refused rather than read differently: a rate modelled in the model
-    (RATE -1 or -2), SS with II 0 (a constant infusion at steady state), SS on a row that is
-    not a dose, several subjects (ID with more than one value: one regimen per subject), a
-    fractional ADDL, and both RATE and DUR on one row."""
+    ``RATE`` -1 is an infusion of AMT whose rate the model sets (``rate CMT = …``,
+    ``tq.infusion(..., rate="model")``) and -2 one whose duration it sets (``duration CMT =
+    …``).
+
+    Not supported, so refused rather than read differently: SS with II 0 (a constant
+    infusion at steady state), SS on a row that is not a dose, several subjects (ID with
+    more than one value: one regimen per subject), a fractional ADDL, both RATE and DUR on
+    one row, and a RATE below 0 other than -1 and -2 (or with a DUR)."""
     cols = _columns(table)
     need = {"TIME", "AMT", "CMT"} - set(cols)
     if need:
@@ -440,15 +550,28 @@ def regimen_from_table(table, *, targets: Mapping | None = None) -> Regimen:
                 f"Row {i}: SS {ss:g} needs II > 0 (SS with II 0, a constant infusion at "
                 "steady state, is not supported)."
             )
+        steady = {0: None, 1: True, 2: "add"}[int(ss)]
         rate, dur = _cell(row.get("RATE")), _cell(row.get("DUR"))
-        if rate is not None and rate < 0:
+        if rate is not None and rate < 0 and rate not in (-1, -2):
             raise ValueError(
-                f"Row {i}: RATE {rate:g} (a rate modelled in the model, as in NONMEM's -1/-2) "
-                "is not supported; give RATE or DUR."
+                f"Row {i}: RATE {rate:g}: a negative RATE is -1 (the rate set by the model, "
+                "'rate CMT = …') or -2 (the duration set by the model, 'duration CMT = …')."
             )
+        if rate in (-1, -2):
+            if dur:
+                raise ValueError(
+                    f"Row {i}: RATE {rate:g} sets the infusion from the model; leave DUR out "
+                    f"(DUR {dur:g})."
+                )
+            set_by = {"rate": "model"} if rate == -1 else {"duration": "model"}
+            if steady is not None:
+                rep = {"start": t, "every": ii, "n": int(addl) + 1, "steady": steady}
+            else:
+                rep = {"times": [t + k * ii for k in range(int(addl) + 1)]}
+            out = out + infusion(target, amount=amt, **set_by, **rep)
+            continue
         if rate and dur:
             raise ValueError(f"Row {i}: give RATE or DUR, not both (RATE {rate:g}, DUR {dur:g}).")
-        steady = {0: None, 1: True, 2: "add"}[int(ss)]
         if steady is not None:  # the dose and ADDL more, every II, the first at steady state
             rep = {"start": t, "every": ii, "n": int(addl) + 1, "steady": steady}
         else:
@@ -592,7 +715,7 @@ def _check_event(event, **numbers) -> None:
             raise TypeError(f"A {kind} {name} must be a number, not {v!r}.")
         if not math.isfinite(v):
             raise ValueError(f"A {kind} {name} must be finite, not {v!r}.")
-        if name in ("amount", "rate") and v < 0:
+        if name in ("amount", "rate", "total") and v < 0:
             raise ValueError(f"A {kind} {name} must be >= 0, not {v:g}.")
         object.__setattr__(event, name, float(v))
 

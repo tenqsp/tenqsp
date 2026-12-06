@@ -221,10 +221,20 @@ def _canon(ir: ModelIR) -> dict:
     doses: dict[tuple, list] = {}
     for ds in ir.doses:
         shape = None if ds.shape is None else c.expr(ds.shape)
+        over = None if ds.duration is None else c.expr(ds.duration)
         doses.setdefault((ds.target, _where(ds.where)), []).extend(
-            (float(t), c.expr(a), shape) for t, a in zip(ds.times, ds.amounts, strict=True)
+            (float(t), c.expr(a), shape)
+            + ((over,) if over is not None else ())
+            + ((ds.steady, float(ds.interval)) if ds.steady is not None and k == 0 else ())
+            for k, (t, a) in enumerate(zip(ds.times, ds.amounts, strict=True))
         )
     out["doses"] = {k: sorted(v, key=lambda x: (x[0], str(x[1]))) for k, v in doses.items()}
+    if ir.resets:
+        out["resets"] = sorted(float(t) for r in ir.resets for t in r.times)
+    if ir.durations:
+        out["infusion durations"] = {x.target: c.expr(x.value) for x in ir.durations}
+    if ir.rates:
+        out["infusion rates"] = {x.target: c.expr(x.value) for x in ir.rates}
     out["lags"] = {x.target: c.expr(x.value) for x in ir.lags}
     out["bioavailabilities"] = {x.target: c.expr(x.value) for x in ir.bioavailabilities}
     out["observables"] = {o.name: (c.expr(o.expr), _where(o.where)) for o in ir.observables}

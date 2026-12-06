@@ -424,7 +424,10 @@ def _use_jax_backend(replay: bool = False, gradients: bool = False):
         _V9["jax"] += 1
         _V9["sparse"] += jax_backend.tier(self) == "sparse"
         reg = options.get("regimen")
-        if reg is not None and reg.cuts:  # run in pieces (resets, steady state): no one record
+        model_cuts = reg is None and (
+            bool(self.ir.resets) or any(d.steady is not None for d in self.ir.doses)
+        )  # the model's own doses with resets or steady state: run in pieces too
+        if model_cuts or (reg is not None and reg.cuts):  # in pieces: no one record
             _V9["replay_skipped"] += bool(replay)
             return sol
         if replay:

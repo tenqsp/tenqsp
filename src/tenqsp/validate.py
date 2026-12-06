@@ -1509,6 +1509,26 @@ class _Checker:
                     "a dose density" if density else "a dose amount",
                 )
                 self.forbid_state(a, w, "a dose amount")
+            if d.duration is not None:
+                if free:
+                    self.add(
+                        "error",
+                        w,
+                        "an infusion goes into a compartment or one element of a field.",
+                    )
+                else:
+                    self.check_positive(d.duration, w, "an infusion duration")
+            if d.steady is not None:
+                if d.steady not in ("replace", "add"):
+                    self.add("error", w, f"steady is 'replace' or 'add', not {d.steady!r}.")
+                if not (_is_number(d.interval) and d.interval > 0):
+                    self.add("error", w, "a dose at steady state needs an interval > 0.")
+            elif d.interval is not None:
+                self.add("error", w, "an interval is given only with a dose at steady state.")
+        for i, r in enumerate(self.ir.resets):
+            w = f"reset {i + 1}"
+            if not r.times or not all(_is_number(t) and t >= 0 for t in r.times):
+                self.add("error", w, "reset times must be finite numbers >= 0.")
 
     def check_arrivals(self) -> None:
         """Lags and bioavailabilities: one per place (a field or compartment), from
@@ -1532,6 +1552,32 @@ class _Checker:
                         f"{kind} of '{x.target}'",
                         "the model gives no doses there; it acts on a regimen's doses only.",
                     )
+
+    def check_model_rates(self) -> None:
+        """Durations and rates of infusions set by the model: one per place (a field or
+        compartment), from parameters, a single number > 0."""
+        for kind, specs in (("duration", self.ir.durations), ("rate", self.ir.rates)):
+            seen: set[str] = set()
+            for x in specs:
+                w = f"{kind} of '{x.target}'"
+                if self.kind.get(x.target) not in ("field", "compartment"):
+                    self.add("error", w, f"'{x.target}' is not a field or compartment.")
+                if x.target in seen:
+                    self.add("error", w, f"'{x.target}' has more than one {kind}; give one.")
+                seen.add(x.target)
+                self.check_positive(x.value, w, f"an infusion {kind}")
+
+    def check_positive(self, text: str, where: str, desc: str) -> None:
+        """An infusion duration or rate: parameters only, a single number, > 0."""
+        self.require_within(self.dims(text, where), (), where, desc)
+        self.forbid_state(text, where, desc)
+        expr = self.parse(text, where)
+        if expr is None:
+            return
+        for v in self.values_of(expr):
+            if not v > 0:
+                self.add("error", where, f"must be > 0 (found {v:g}).")
+                return
 
     def arrival_axes(self, kind: str, target: str) -> tuple[str, ...]:
         """The axes a lag (none) or a bioavailability (the field's categorical ones) may vary
@@ -1777,6 +1823,10 @@ class _Checker:
             places += [(a, f"a dose amount into '{d.target}'") for a in d.amounts]
             if d.shape:
                 places.append((d.shape, f"the shape of a dose into '{d.target}'"))
+        places += [(d.duration, f"the duration of a dose into '{d.target}'")
+                   for d in ir.doses if d.duration]  # fmt: skip
+        places += [(x.value, f"the infusion duration of '{x.target}'") for x in ir.durations]
+        places += [(x.value, f"the infusion rate of '{x.target}'") for x in ir.rates]
         places += [(x.value, f"the lag of '{x.target}'") for x in ir.lags]
         places += [(x.value, f"the bioavailability of '{x.target}'") for x in ir.bioavailabilities]
         places += [(f.weights, f"the weights of '{f.name}'") for f in ir.fields if f.weights]
@@ -1948,6 +1998,7 @@ def validate(ir: ModelIR, *, raise_on_error: bool = True) -> Report:
     c.check_inits()
     c.check_doses()
     c.check_arrivals()
+    c.check_model_rates()
     c.check_observables()
     c.check_extinctions()
     c.check_events()
@@ -2001,6 +2052,12 @@ def validate_values(ir: ModelIR) -> None:
             c.check_nonnegative(
                 x.value, f"{kind} of '{x.target}'", f"a {kind}", c.arrival_axes(kind, x.target)
             )
+    for kind, specs in (("duration", ir.durations), ("rate", ir.rates)):
+        for x in specs:
+            c.check_positive(x.value, f"{kind} of '{x.target}'", f"an infusion {kind}")
+    for i, d in enumerate(ir.doses):
+        if d.duration is not None:
+            c.check_positive(d.duration, f"dose {i + 1} into '{d.target}'", "an infusion duration")
     errors = [i for i in c.issues if i.level == "error"]
     if errors:
         raise ModelError(errors)

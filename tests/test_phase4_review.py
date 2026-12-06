@@ -98,7 +98,7 @@ def test_per_category_values_merge_label_by_label():
     "extra, match",
     [
         ({"EVID": [1, 5]}, "EVID 5"),
-        ({"RATE": [-1, 0]}, "RATE -1"),
+        ({"RATE": [-5, 0]}, "RATE -5"),
         ({"SS": [1, 0]}, "needs II > 0"),
         ({"ID": [1, 2]}, "several subjects"),
         ({"ADDL": [1.5, 0], "II": [12, 0]}, "whole number"),

@@ -49,6 +49,7 @@ from .ir import (
     CompartmentSpec,
     DefinitionSpec,
     DoseSpec,
+    DurationSpec,
     EventSpec,
     ExtinctionSpec,
     FieldSpec,
@@ -58,6 +59,8 @@ from .ir import (
     ModelIR,
     ObservableSpec,
     ParamSpec,
+    RateSpec,
+    ResetSpec,
     TermSpec,
     TransferSpec,
     TransitionSpec,
@@ -692,6 +695,9 @@ class Model:
         self._inits: list[InitSpec] = []
         self._doses: list[DoseSpec] = []
         self._lags: list[LagSpec] = []
+        self._durations: list[DurationSpec] = []
+        self._rates: list[RateSpec] = []
+        self._resets: list[ResetSpec] = []
         self._bioavailabilities: list[BioavailabilitySpec] = []
         self._observables: list[ObservableSpec] = []
         self._extinctions: list[ExtinctionSpec] = []
@@ -1350,7 +1356,15 @@ class Model:
             self._inits.append(spec)
 
     def dose(
-        self, target, *, times: Sequence[float], amounts=None, shape=None, density=None
+        self,
+        target,
+        *,
+        times: Sequence[float],
+        amounts=None,
+        shape=None,
+        density=None,
+        duration=None,
+        steady=None,
     ) -> None:
         """Bolus doses at ``times``, with one amount for every time or one per time.
 
@@ -1363,6 +1377,12 @@ class Model:
           spread by the shape and the cells receive exactly the amount), or a density added
           to the field, ``m.dose(B, times=[0], density=1e6*tq.exp(-z))``. A slice leaving some
           axes free doses only there.
+
+        ``duration`` (a number, or a formula of parameters): each dose is an infusion of its
+        amount over that long, from its time (into a compartment or one element). ``steady``
+        (``True`` or ``"add"``): the first dose is given at steady state, as
+        ``tq.bolus(..., steady=)``; the times must then be evenly spaced (their spacing is
+        the dosing interval), or a single time with ``steady=(True, interval)``.
         """
         tgt, where = self._end_of(target, "dose")
         times_t = tuple(_number(t, "dose time") for t in np.ravel(times))
@@ -1398,9 +1418,54 @@ class Model:
             amts = tuple(_text(a) for a in given)
         else:
             amts = (_text(given),) * len(times_t)
+        dur = None
+        if duration is not None:
+            if free:
+                raise ValueError(
+                    f"dose into '{tgt}': an infusion (duration=) goes into a compartment or "
+                    "one element of a field."
+                )
+            dur = _text(duration)
+        mode, interval = _steady_of(steady, times_t, tgt)
         self._doses.append(
-            DoseSpec(tgt, times_t, amts, where=where, shape=None if shape is None else _text(shape))
+            DoseSpec(
+                tgt,
+                times_t,
+                amts,
+                where=where,
+                shape=None if shape is None else _text(shape),
+                duration=dur,
+                steady=mode,
+                interval=interval,
+            )  # fmt: skip
         )
+
+    def reset(self, *, times: Sequence[float]) -> None:
+        """At each of ``times`` the state goes back to its starting values, as
+        ``tq.reset(at=...)`` (NONMEM's EVID 3); doses at the same time are given after it."""
+        times_t = tuple(_number(t, "reset time") for t in np.ravel(times))
+        if not times_t:
+            raise ValueError("reset: times= is empty.")
+        self._resets.append(ResetSpec(times_t))
+
+    def infusion_duration(self, target, value) -> None:
+        """An infusion into ``target`` given with ``duration="model"`` (NONMEM's RATE -2)
+        lasts ``value``, a formula of parameters, > 0 (read once per run, as a lag): its
+        amount is kept and its rate is amount / duration. In the notation:
+        ``duration centr = D1``."""
+        tgt = self._name_of(target, "field", "compartment", role="duration")
+        if any(x.target == tgt for x in self._durations):
+            raise ValueError(f"duration: '{tgt}' already has a duration; give one per place.")
+        self._durations.append(DurationSpec(tgt, _text(value)))
+
+    def infusion_rate(self, target, value) -> None:
+        """An infusion into ``target`` given with ``rate="model"`` (NONMEM's RATE -1) runs
+        at ``value``, a formula of parameters, > 0 (read once per run, as a lag): its amount
+        is kept and its duration is amount / rate. In the notation: ``rate centr = R1``."""
+        tgt = self._name_of(target, "field", "compartment", role="rate")
+        if any(x.target == tgt for x in self._rates):
+            raise ValueError(f"rate: '{tgt}' already has a rate; give one per place.")
+        self._rates.append(RateSpec(tgt, _text(value)))
 
     def lag(self, target, value) -> None:
         """Every dose into ``target`` (a compartment, or every element of a field) arrives
@@ -1621,6 +1686,9 @@ class Model:
             boundaries=tuple(self._boundaries),
             inits=tuple(self._inits),
             doses=tuple(self._doses),
+            resets=tuple(self._resets),
+            durations=tuple(self._durations),
+            rates=tuple(self._rates),
             lags=tuple(self._lags),
             bioavailabilities=tuple(self._bioavailabilities),
             observables=tuple(self._observables),
@@ -1709,6 +1777,9 @@ class Model:
         m._boundaries = list(ir.boundaries)
         m._inits = list(ir.inits)
         m._doses = list(ir.doses)
+        m._resets = list(ir.resets)
+        m._durations = list(ir.durations)
+        m._rates = list(ir.rates)
         m._lags = list(ir.lags)
         m._bioavailabilities = list(ir.bioavailabilities)
         m._observables = list(ir.observables)
@@ -1823,6 +1894,47 @@ def _number(x, role: str) -> float:
     if not np.isfinite(v):
         raise ValueError(f"{role}: {v} is not a finite number.")
     return v
+
+
+def _steady_of(steady, times: tuple[float, ...], target: str):
+    """``(mode, interval)`` of ``m.dose(steady=)``: None/False, True, "add", or either with
+    the interval, ``(True, 12)``; without one, the spacing of the times."""
+    interval = None
+    if isinstance(steady, tuple):
+        if len(steady) != 2:
+            raise ValueError("dose: steady= is True, 'add', or (True or 'add', interval).")
+        steady, interval = steady
+        interval = _number(interval, "steady-state interval")
+    if steady is None or steady is False:
+        return None, None
+    if steady is True:
+        mode = "replace"
+    elif steady == "add":
+        mode = "add"
+    else:
+        raise ValueError(f"dose: steady= is True (SS=1) or 'add' (SS=2), not {steady!r}.")
+    if interval is None:
+        if len(times) < 2:
+            raise ValueError(
+                f"dose into '{target}' at steady state: one time gives no dosing interval; "
+                "give steady=(True, interval), or the times of the repeated doses."
+            )
+        steps = np.diff(times)
+        interval = float(steps[0])
+        if not np.allclose(steps, interval, rtol=1e-9, atol=0.0):
+            raise ValueError(
+                f"dose into '{target}' at steady state: the times are not evenly spaced, so "
+                "they give no single dosing interval."
+            )
+    if not interval > 0:
+        raise ValueError(f"dose: a steady-state interval must be > 0, not {interval:g}.")
+    expected = times[0] + interval * np.arange(len(times))
+    if not np.allclose(times, expected, rtol=1e-9, atol=1e-12):
+        raise ValueError(
+            f"dose into '{target}' at steady state: the times must be the first time and every "
+            f"{interval:g} after it."
+        )
+    return mode, interval
 
 
 def _flag(x, role: str) -> bool:

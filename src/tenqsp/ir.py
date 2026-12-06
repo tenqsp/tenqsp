@@ -31,7 +31,7 @@ import json
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-IR_VERSION = "0.13"
+IR_VERSION = "0.14"
 # older versions this reader still accepts, with what changed since:
 #   0.1 -> 0.2: ExtinctionSpec gained noise_floor (default False)
 #   0.2 -> 0.3: ExtinctionSpec gained where (slices of fields; default: whole members)
@@ -63,8 +63,27 @@ IR_VERSION = "0.13"
 #               shells, with face areas and cell volumes from the geometry
 #   0.12 -> 0.13: events triggered by the state (decided 2026-12-05): EventSpec, ModelIR.events
 #               (default none)
+#   0.13 -> 0.14: infusions whose duration or rate the model sets (DurationSpec, RateSpec;
+#               NONMEM's RATE -2 and -1); DoseSpec.duration (an infusion over that long),
+#               DoseSpec.steady and interval (the first dose at steady state); ResetSpec
+#               (the state back to its starting values); all default to none
 READABLE_VERSIONS = frozenset(
-    {"0.1", "0.2", "0.3", "0.4", "0.5", "0.6", "0.7", "0.8", "0.9", "0.10", "0.11", "0.12", "0.13"}
+    {
+        "0.1",
+        "0.2",
+        "0.3",
+        "0.4",
+        "0.5",
+        "0.6",
+        "0.7",
+        "0.8",
+        "0.9",
+        "0.10",
+        "0.11",
+        "0.12",
+        "0.13",
+        "0.14",
+    }
 )
 
 Where = tuple[tuple[str, str], ...]  # a slice: (axis, label) pairs fixing categories
@@ -260,6 +279,39 @@ class DoseSpec:
     amounts: tuple[str, ...]
     where: Where = ()
     shape: str | None = None
+    # IR 0.14: an infusion, each amount given over ``duration`` (a number or a formula of
+    # parameters) from its time; ``steady`` ("replace" or "add"): the first dose given at
+    # steady state, repeated every ``interval`` (NONMEM's SS=1 and SS=2)
+    duration: str | None = None
+    steady: str | None = None
+    interval: float | None = None
+
+
+@dataclass(frozen=True)
+class ResetSpec:
+    """At each of ``times`` the state goes back to its starting values (NONMEM's EVID 3)."""
+
+    times: tuple[float, ...]
+
+
+@dataclass(frozen=True)
+class DurationSpec:
+    """An infusion into ``target`` given with its duration set by the model
+    (``tq.infusion(..., duration="model")``, NONMEM's RATE -2) lasts ``value`` (a formula of
+    parameters, > 0); its amount is kept, its rate is amount / duration."""
+
+    target: str
+    value: str
+
+
+@dataclass(frozen=True)
+class RateSpec:
+    """An infusion into ``target`` given with its rate set by the model
+    (``tq.infusion(..., rate="model")``, NONMEM's RATE -1) runs at ``value`` (a formula of
+    parameters, > 0); its amount is kept, its duration is amount / rate."""
+
+    target: str
+    value: str
 
 
 @dataclass(frozen=True)
@@ -365,6 +417,9 @@ _LISTS: dict[str, type] = {
     "boundaries": BoundarySpec,
     "inits": InitSpec,
     "doses": DoseSpec,
+    "resets": ResetSpec,
+    "durations": DurationSpec,
+    "rates": RateSpec,
     "lags": LagSpec,
     "bioavailabilities": BioavailabilitySpec,
     "observables": ObservableSpec,
@@ -390,6 +445,9 @@ class ModelIR:
     boundaries: tuple[BoundarySpec, ...] = ()
     inits: tuple[InitSpec, ...] = ()
     doses: tuple[DoseSpec, ...] = ()
+    resets: tuple[ResetSpec, ...] = ()
+    durations: tuple[DurationSpec, ...] = ()
+    rates: tuple[RateSpec, ...] = ()
     lags: tuple[LagSpec, ...] = ()
     bioavailabilities: tuple[BioavailabilitySpec, ...] = ()
     observables: tuple[ObservableSpec, ...] = ()
@@ -451,6 +509,8 @@ class ModelIR:
             p["value"] = None
         for dose in d["doses"]:
             dose["times"] = len(dose["times"])
+        for r in d["resets"]:
+            r["times"] = len(r["times"])
         return hashlib.sha256(json.dumps(_floats(d), sort_keys=True).encode()).hexdigest()
 
     # ------------------------------------------------------------------ lookups

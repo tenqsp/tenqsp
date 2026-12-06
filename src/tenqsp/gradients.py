@@ -84,7 +84,8 @@ _STATUS = {
     jb.TOO_MANY_EVENTS: f"more than {jb.MAX_EVENTS} switch events (a condition flips back and "
     "forth)",
     jb.TOO_MANY_EXTINCTIONS: f"more than {jb.EXTINCTION_RECORDS} extinctions",
-    jb.BAD_ARRIVAL: "a lag or bioavailability below 0 or not finite",
+    jb.BAD_ARRIVAL: "a lag or bioavailability below 0 or not finite, or an infusion duration "
+    "or rate set by the model not above 0",
     jb.BAD_REGIMEN: "a dose or infusion moved before the start (or across a reset or "
     "steady-state time), or a negative amount, rate or duration",
     12: "no steady state within the most dosing intervals tried",
@@ -286,6 +287,8 @@ class FunctionBatch:
             why = native.unsupported(cm, self.derivatives)
             if why is None and any(getattr(run, "over_time", None) for run, _ in runs):
                 why = "a parameter given over time (tq.series); use backend='jax'"
+            if why is None and any(_model_set(run) for run, _ in runs):
+                why = "an infusion whose duration or rate the model sets; use backend='jax'"
             if why is not None:
                 raise ValueError(f"backend='native' is not possible here: {why}.")
             if batch != "vmap":
@@ -406,8 +409,16 @@ class FunctionBatch:
 
 # padded across a batch (jax_backend._prepare's slot layout): name -> padding value
 _PADDED = ("t_out", "before", "b_time", "b_index", "b_amount", "i_start", "i_stop", "i_index",
-           "i_rate", "sw_capacity")  # fmt: skip
-_PAD_VALUE = {"t_out": np.inf, "b_time": np.inf, "i_start": np.inf, "i_stop": np.inf}
+           "i_rate", "sw_capacity", "i_formula", "i_share")  # fmt: skip
+_PAD_VALUE = {"t_out": np.inf, "b_time": np.inf, "i_start": np.inf, "i_stop": np.inf,
+              "i_formula": -1}  # fmt: skip
+_MODEL_RATES = ("i_formula", "i_share")  # infusions whose duration or rate the model sets
+
+
+def _model_set(run) -> bool:
+    """Whether the run has an infusion whose duration or rate the model sets."""
+    f = run.args.get("i_formula")
+    return f is not None and bool(np.any(np.asarray(f) >= 0))
 
 
 def _pad_run(run, sizes) -> None:
@@ -584,6 +595,8 @@ def _why_not_stacked(cm, derivatives, runs, units: int) -> str | None:
         return "reverse derivatives (the replay of a stacked run is not available)"
     if any("before" in run.args for run, _ in runs):
         return "outputs read before a dose (at_dose, tq.before)"
+    if any(_model_set(run) for run, _ in runs):
+        return "an infusion whose duration or rate the model sets"
     if any(getattr(run, "over_time", None) for run, _ in runs):
         return "a parameter given over time (tq.series)"
     if len({float(run.args["t0"]) for run, _ in runs}) > 1:
@@ -824,6 +837,13 @@ def _resolve(cm, wrt, regimen) -> tuple[tuple[str, ...], list[tuple]]:
         raise ValueError(f"wrt: a name is given twice: {names}.")
     for j in {x[1] for x in where if x[0] == "infusion"}:
         whats = {x[2] for x in where if x[0] == "infusion" and x[1] == j}
+        f = infusions[j]
+        if f.model is not None and whats & {"rate", "duration"}:
+            raise ValueError(
+                f"wrt: infusion {j + 1}: its {f.model} is set by the model, so its rate and "
+                "duration follow from the model's parameters; differentiate those, or the "
+                "infusion's amount or start."
+            )
         if {"rate", "amount"} <= whats:
             raise ValueError(
                 f"wrt: infusion {j + 1}: give its rate or its amount, not both (with the "
@@ -959,8 +979,8 @@ def _data(run, where, regimen) -> dict:
     n_slots = len(run.i_event) if run.i_event is not None else 0
     dur = np.zeros(M)
     by_amount = np.zeros(M, dtype=bool)
-    for slot in range(n_slots):
-        dur[slot] = regimen.infusions[run.i_event[slot]].duration
+    for slot in range(n_slots):  # (as run: a duration set by the model at its values)
+        dur[slot] = run.infusions[slot][1] - run.infusions[slot][0]
     for w in where:
         if w[0] == "infusion" and w[2] == "amount":
             by_amount[:n_slots][run.i_event == w[1]] = True
@@ -997,6 +1017,7 @@ def _data(run, where, regimen) -> dict:
         # the direction that steers the steps (module docstring): fixed signs and weights
         "steer": jnp.asarray(rng.choice([-1.0, 1.0], k) * rng.uniform(0.5, 1.5, k)),
         **{key: a[key] for key in _SER if key in a},
+        **{key: a[key] for key in _MODEL_RATES if key in a},
     }
 
 
@@ -1053,6 +1074,7 @@ def _inputs(x, data, model_doses):
         "max_step": data["max_step"],
         "max_steps": data["max_steps"],
         **{key: data[key] for key in _SER if key in data},
+        **{key: data[key] for key in _MODEL_RATES if key in data},
     }
     return args, dot
 
@@ -1103,6 +1125,7 @@ def _function_program(cm, model_doses: bool, capacity: int, outputs):
             args["y_start"],
             before=args["before"],
             **{key: args[key] for key in _SER if key in args},
+            **{key: args[key] for key in _MODEL_RATES if key in args},
         )
         # NaN values and NaN derivatives (the second term: a run that failed before its
         # first step replays nothing, so its outputs would not depend on x at all)
@@ -1323,6 +1346,15 @@ def function(
     """See ``function``."""
     from tenqsp import steady_function as sf
 
+    if isinstance(scenario, list | tuple):
+        scenario = _model_doses_as_regimens(sim, list(scenario), wrt)
+    else:
+        from tenqsp.simulate import Scenario
+
+        one = scenario if scenario is not None else Scenario()
+        if isinstance(one, Scenario):
+            got = _model_doses_as_regimens(sim, [one], wrt)[0]
+            scenario = scenario if got is one else got
     scenarios = list(scenario) if isinstance(scenario, list | tuple) else [scenario]
     if sf.has_cuts([s for s in scenarios if hasattr(s, "regimen")]):
         # resets or steady-state doses: the run in pieces
@@ -1349,6 +1381,46 @@ def function(
     if check is not True:
         raise ValueError("check= is for a list of scenarios (sim.function([sc1, sc2, ...])).")
     return Function(sim, scenario, wrt=wrt, derivatives=derivatives, record_room=record_room)
+
+
+def _model_doses_as_regimens(sim, scenarios, wrt):
+    """Scenarios that use the model's own doses, in a model whose doses include an infusion,
+    a dose at steady state or a reset: those doses as a regimen at the scenario's values
+    (``CompiledModel.model_regimen``). Their amounts are then numbers, so a parameter in
+    ``wrt`` that a dose amount uses is refused (the amount would not follow it)."""
+    from tenqsp.series import split as series_split
+    from tenqsp.simulate import Scenario, _ModelDoses
+
+    todo = [
+        i for i, sc in enumerate(scenarios)
+        if isinstance(sc, Scenario) and isinstance(sc.regimen, _ModelDoses)
+    ]  # fmt: skip
+    ir = sim.model.to_ir()
+    rich = bool(ir.resets) or any(d.duration is not None or d.steady is not None for d in ir.doses)
+    if not todo or not rich:
+        return scenarios
+    cm = _setup(sim, scenarios)
+    if not cm.doses_as_regimen:  # pragma: no cover - the same test as above
+        return scenarios
+    names = [wrt] if isinstance(wrt, str) else list(wrt)
+    base = {re.split(r"\s*\[", str(w).strip())[0] for w in names}
+    for target, _, _, e, _, _ in cm.dose_parts:
+        used = {x.name for x in cm._expand(e).free_symbols} & base
+        if used:
+            raise ValueError(
+                f"wrt: '{sorted(used)[0]}' sets an amount of the model's doses into "
+                f"'{target}'. In a model whose doses include an infusion, a dose at steady "
+                "state or a reset, those doses are given as a regimen, amounts as numbers at "
+                "the scenario's values, so the amount would not follow it. Give the doses as "
+                "a regimen in the scenario and use 'dose 1 amount' (…) instead."
+            )
+    out = list(scenarios)
+    for i in todo:
+        sc = scenarios[i]
+        t0 = 0.0 if sc.start is None else float(sc.start)
+        plain, _ = series_split(cm, sc.params or None, t0)
+        out[i] = sc.replace(regimen=cm.model_regimen(cm.theta(plain)))
+    return out
 
 
 def sensitivity(sim, scenario=None, *, wrt, relative: bool = False) -> Sensitivity:

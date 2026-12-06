@@ -287,7 +287,7 @@ def test_table_steady_and_resets():
         ({"SS": 1, "II": 12, "AMT": 0}, "not a dose"),
         ({"SS": 3, "II": 12}, "SS 3"),
         ({"EVID": 5}, "EVID 5"),
-        ({"RATE": -2}, "RATE -2"),
+        ({"RATE": -3}, "RATE -3"),
         ({"SS": 1, "II": 12, "RATE": 10, "AMT": 200}, "lasts at most its interval"),
     ],
 )
