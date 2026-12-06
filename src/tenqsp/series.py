@@ -170,6 +170,17 @@ def split(cm, params, t0: float):
     return plain, out
 
 
+def frozen(params, t: float):
+    """``params`` with every series held at its value at ``t`` (a one-point series of the same
+    kind, so a line keeps its slots, with slope zero): the parameters of a steady state's
+    cycle at ``t``, a hypothetical history with the parameters as they are at ``t``."""
+    if not params or not any(isinstance(v, series) for v in params.values()):
+        return params
+    return {k: (series([t], [float(np.asarray(v.at(t)))], v.interpolate)
+                if isinstance(v, series) else v)
+            for k, v in params.items()}  # fmt: skip
+
+
 def change_times(found, t0: float, t1: float) -> list[float]:
     """Where any series changes inside ``(t0, t1)``: segment boundaries."""
     return sorted({p for _, s in found.values() for p, _, _ in s.pieces(t0, t1) if t0 < p < t1})

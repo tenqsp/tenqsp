@@ -48,10 +48,12 @@ rate centr = R1
   their starting values and `once` events may fire again. With a dose at the same time
   (EVID 4) the reset comes first.
 - Order at one time: reset, then SS=1 replacement, then SS=2 addition, then the doses.
-- The steady state is computed with the parameters as they are at `t`. Refused: no interval;
-  an infusion longer than its interval; two steady regimens at one time with different
-  intervals; a model with events (the cycles would have to replay them); a parameter given
-  over time (`tq.series`) that changes during the cycle `[t, t + II)`.
+- The steady state is computed with the parameters as they are at `t`, including parameters
+  given over time (`tq.series`) at their value at `t` (NONMEM: the SS record's own values);
+  the cycles are a hypothetical history with the parameters constant. After `t` the run
+  follows the series. Refused: no interval; an infusion longer than its interval; two steady
+  regimens at one time with different intervals; a model with events (the cycles would have
+  to replay them).
 
 ## Mechanism
 
@@ -113,6 +115,11 @@ parameter, as a lag moves a dose (`arrive` in `jax_backend`), with derivatives.
   iterate jumps ahead geometrically (kept only if finite and keeps non-negative states
   non-negative; the next cycles check it). At most 1,000 cycles. Host solves (`steady.solve`):
   one backend solve per cycle. JAX (`steady_function`): a `while_loop` with the same rule.
+- **Parameters given over time.** The cycles hold every series at its value at `t`
+  (`series.frozen`: a one-point series of the same kind, so a line keeps its slope and start
+  slots, with slope zero), on both backends; the pieces after `t` use the series. A series
+  may change anywhere, inside the first interval too. Series values are data, not `wrt`
+  inputs, so the derivatives of `y*` with respect to the other parameters are unchanged.
 - **JAX functions.** The program takes `dot["y_start"]` (a tangent of the starting state).
   A scenario becomes K pieces run by one `lax.scan`; each piece's start is data (starting
   values, end of the piece before, steady state), plus an added steady state, so plain and

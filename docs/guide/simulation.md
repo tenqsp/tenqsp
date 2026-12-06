@@ -192,8 +192,10 @@ scenarios with and without series, and a scenario with a series saves to JSON. A
 refused, with a message naming the reason, for a parameter that is read once per run (a
 compartment volume, a dose amount, a lag or bioavailability, a time in a condition on `t`),
 for one that an event sets, and for one with a value per cell of a field. The initial
-conditions read the value at the start time. The native backend and stacked batches do not
-take a series yet; use `backend="jax"` and the default batch.
+conditions read the value at the start time, and a
+[dose at steady state](doses.md#steady-state-doses-and-resets) the value at its time. The
+native backend and stacked batches do not take a series yet; use `backend="jax"` and the
+default batch.
 [Tutorial 14](../tutorials/14_troughs_and_covariates.ipynb) follows a creatinine clearance
 that falls over five days of dosing, under the three conventions.
 

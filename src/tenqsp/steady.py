@@ -12,9 +12,11 @@ state minus the run's starting values), then the doses there (the steady dose am
 
 **The steady state** ``y*`` is the fixed point of ``Phi``: the state one interval after
 starting from ``y`` just before the steady dose(s), giving them, with the parameters as at
-``t``. It is found by repeating cycles until two in a row end in the same state within the
-tolerances, allowing for how slowly they converge (and jumping ahead along a steady rate of
-convergence); after ``MAX_CYCLES`` cycles it is an error.
+``t`` (a parameter given over time held at its value at ``t``: the cycles stand for a
+history with the parameters constant). It is found by repeating cycles until two in a row
+end in the same state within the tolerances, allowing for how slowly they converge (and
+jumping ahead along a steady rate of convergence); after ``MAX_CYCLES`` cycles it is an
+error.
 
 Output rows exactly at a cut time read the state after the cut and the doses there (as after
 a dose). Rows read before the doses there (``at_dose="before"``, ``tq.before``) read, at a
@@ -174,11 +176,10 @@ def cuts_of(regimen: Regimen, t0: float, t1: float) -> list[Cut]:
     return [by_time[t] for t in sorted(by_time)]
 
 
-def make_plan(cm, regimen, t0, t1, times, at_dose, th, over_time) -> Plan:
+def make_plan(cm, regimen, t0, t1, times, at_dose, th) -> Plan:
     """Cut the run at its resets and steady-state doses (see the module docstring), check
     what cannot be done, and give each piece its output rows."""
     from tenqsp.regimen import marked_times
-    from tenqsp.series import change_times
 
     if cm.n_states == 0:
         raise ValueError(
@@ -202,13 +203,6 @@ def make_plan(cm, regimen, t0, t1, times, at_dose, th, over_time) -> Plan:
                 f"A dose at steady state at t = {c.time:g}: the model has events (when ...: "
                 "blocks), and a steady state would have to replay them every cycle. Give "
                 "the doses that lead to it instead (or start from sim.pre_run(...))."
-            )
-        moved = change_times(over_time, c.time, c.time + c.interval) if over_time else []
-        if moved:
-            raise ValueError(
-                f"A dose at steady state at t = {c.time:g} (every {c.interval:g}): a parameter "
-                f"given over time changes at t = {moved[0]:g}, inside the cycle; the steady "
-                "state needs the parameters constant over one interval."
             )
         for e in steady:
             cells, _ = _cells(cm, e, th)
@@ -333,9 +327,11 @@ def steady_state(backend_solve, cm, cut: Cut, events, y_start, params, theta, op
     """The steady state ``y*`` of ``events`` (given at ``cut.time``, every ``cut.interval``)
     and the number of cycles it took (host: one solve per cycle)."""
     from tenqsp.backends.scipy_backend import SolverError
+    from tenqsp.series import frozen
 
     reg = Regimen(dataclasses.replace(e, steady=None, interval=None) for e in events)
     t, tau = cut.time, cut.interval
+    params = frozen(params, t)  # the cycles: every parameter as it is at t
     rtol = opts.get("rtol", 1e-6)
     atol = np.asarray(opts.get("atol", 1e-6), dtype=np.float64)
     keep = {k: v for k, v in opts.items() if k not in ("at_dose", "ledger")}
@@ -396,10 +392,10 @@ def solve(backend_solve, cm, t_span, *, times=None, params=None, theta=None, reg
         raise ValueError(
             "Give either params= (changes by name) or theta= (whole vector), not both."
         )
-    plain_params, over_time = series_split(cm, params, t0)
+    plain_params, _ = series_split(cm, params, t0)
     th = np.array(cm._th(cm.theta(plain_params) if theta is None else theta))
     cm.check_values(th)
-    plan = make_plan(cm, regimen, t0, t1, times, at_dose, th, over_time)
+    plan = make_plan(cm, regimen, t0, t1, times, at_dose, th)
     y_base = base_state(cm, th, initial)
     prev_end = y_base
     done = []  # (piece, solution, starting state, jumps [(label, before, after)])

@@ -307,8 +307,6 @@ def test_solve_refusals(one):
         one.solve((0, 24), regimen=s12 + tq.bolus("A", 1, start=0, every=24, steady=True))
     with pytest.raises(ValueError, match="before the start"):
         one.solve((5, 24), regimen=tq.reset(at=1))
-    with pytest.raises(ValueError, match="changes at t = 6"):
-        one.solve((0, 24), regimen=s12, params={"CL": tq.series([0, 6, 30], [2, 3, 3])})
     ev = tq.Model.from_text(START + "\nevent e when A < 1:\n    A = A + 1\n")
     with pytest.raises(ValueError, match="the model has events"):
         ev.solve((0, 24), regimen=tq.Regimen([tq.Bolus("A", 0.0, 1.0, steady="replace",
@@ -653,3 +651,130 @@ def test_row_before_the_dose_at_a_steady_state(one, case):
     np.testing.assert_allclose(np.asarray(f(f.x0)["A"]), closed(f.x0), rtol=1e-7)
     J = np.asarray(jax.jacfwd(lambda x: f(x)["A"])(f.x0))
     np.testing.assert_allclose(J, _fd(closed, f.x0), rtol=1e-5, atol=1e-7)
+
+
+# ------------------------------------------------- parameters given over time (tq.series)
+
+VANCO = """
+model vanco
+param a=0.06, CLcr=100, V=50.4
+CL = a*(0.689*CLcr+3.66)
+d_t(A) = -CL/V*A
+"""
+_CLCR = ([0, 24, 48, 72, 96], [100, 85, 65, 50, 45])
+
+
+@pytest.fixture(scope="module")
+def vanco():
+    return tq.Model.from_text(VANCO)
+
+
+def _k_vanco(clcr, a=0.06, V=50.4):
+    return a * (0.689 * clcr + 3.66) / V
+
+
+def _from_steady(model, reg, params, y_star, t1, times, backend):
+    """The same run without the steady flag, started from ``y_star`` given explicitly."""
+    plain = tq.Regimen(
+        type(e)(**{**{f: getattr(e, f) for f in e.__dataclass_fields__}, "steady": None,
+                   "interval": None})
+        for e in reg.events
+    )  # fmt: skip
+    return model.solve((0, t1), times=times, regimen=plain, params=params, initial=y_star,
+                       backend=backend, **TOL)  # fmt: skip
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize("kind", ["next", "previous", "linear"])
+def test_steady_state_with_a_series_uses_its_value_at_t(vanco, backend, kind):
+    """The cycles hold a parameter given over time at its value at the steady dose's time
+    (here 100: the point's own value for every convention); the run after goes on with the
+    series."""
+    ser = tq.series(*_CLCR, interpolate=kind)
+    reg = tq.bolus("A", 1000, start=0, every=12, n=10, steady=True)
+    times = [tq.before(0), 6, tq.before(12), tq.before(24), 30, tq.before(36), tq.before(60)]
+    s = vanco.solve((0, 120), times=times, regimen=reg, params={"CLcr": ser}, backend=backend,
+                    **TOL)  # fmt: skip
+    y_star = trough(1000, _k_vanco(100), 12)
+    assert s["A"][0] / 50.4 == pytest.approx(10.904591956642507, rel=1e-7)
+    assert s["A"][0] == pytest.approx(y_star, rel=1e-7)
+    ref = _from_steady(vanco, reg, {"CLcr": ser}, [y_star], 120, times[1:], backend)
+    np.testing.assert_allclose(s["A"][1:], ref["A"], rtol=1e-7)
+    if kind == "next":  # (0, 24] at 85: the first trough after
+        k85 = _k_vanco(85)
+        assert s["A"][2] == pytest.approx((y_star + 1000) * np.exp(-12 * k85), rel=1e-7)
+    balanced(s)
+    if backend == "jax":
+        sim = vanco.simulator(outputs=["A"], **TOL)
+        f = sim.function(tq.Scenario(regimen=reg, times=times, params={"CLcr": ser}),
+                         wrt=["a"])  # fmt: skip
+        np.testing.assert_allclose(np.asarray(f(f.x0)["A"]), s["A"], rtol=1e-7)
+
+
+def test_steady_state_with_a_series_derivative(vanco):
+    """A derivative with respect to an ordinary parameter of the steady trough when another
+    parameter is given over time: against the closed form at the series' value at t."""
+    ser = tq.series(*_CLCR)
+    reg = tq.bolus("A", 1000, start=0, every=12, n=10, steady=True)
+    sim = vanco.simulator(outputs=["A"], **TOL)
+    f = sim.function(tq.Scenario(regimen=reg, times=(tq.before(0),), params={"CLcr": ser}),
+                     wrt=["a", "V"])  # fmt: skip
+
+    def closed(x):
+        return np.array([trough(1000, _k_vanco(100, x[0], x[1]), 12)])
+
+    np.testing.assert_allclose(np.asarray(f(f.x0)["A"]), closed(f.x0), rtol=1e-7)
+    J = np.asarray(jax.jacfwd(lambda x: f(x)["A"])(f.x0))
+    np.testing.assert_allclose(J, _fd(closed, f.x0), rtol=1e-5)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_steady_state_added_with_a_series(vanco, backend):
+    """SS=2 at t = 24 with a series: the added steady state at the value at 24 (85; the
+    interval after it is at 65), on top of an earlier dose decayed under the series."""
+    ser = tq.series(*_CLCR)
+    reg = tq.bolus("A", 500, times=[0]) + tq.bolus("A", 1000, start=24, every=12, n=4,
+                                                   steady="add")  # fmt: skip
+    times = [tq.before(24), 24, tq.before(36), tq.before(60)]
+    s = vanco.solve((0, 72), times=times, regimen=reg, params={"CLcr": ser}, backend=backend,
+                    **TOL)  # fmt: skip
+    k85 = _k_vanco(85)
+    want = 500 * np.exp(-24 * k85) + trough(1000, k85, 12)
+    assert s["A"][0] == pytest.approx(want, rel=1e-7)
+    later = tq.bolus("A", 1000, start=24, every=12, n=4)
+    ref = vanco.solve((24, 72), times=[24, tq.before(36), tq.before(60)], regimen=later,
+                      params={"CLcr": ser}, initial=[want], backend=backend, **TOL)  # fmt: skip
+    np.testing.assert_allclose(s["A"][1:], ref["A"], rtol=1e-7)
+    balanced(s)
+    if backend == "jax":
+        sim = vanco.simulator(outputs=["A"], **TOL)
+        f = sim.function(tq.Scenario(regimen=reg, times=times, params={"CLcr": ser}),
+                         wrt=["a"])  # fmt: skip
+        np.testing.assert_allclose(np.asarray(f(f.x0)["A"]), s["A"], rtol=1e-7)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_steady_state_with_a_series_changing_inside_the_cycle(one, backend):
+    """A series that changes inside the first interval (at t = 6, every 12) is accepted: the
+    steady state is the one at the value at t; the run then follows the series."""
+    ser = tq.series([0, 6, 30], [2, 3, 3])  # CL: 2 at t = 0, 3 on (0, 6]
+    reg = tq.bolus("A", 100, start=0, every=12, n=3, steady=True)
+    times = [tq.before(0), 3, 6, tq.before(12), 20]
+    s = one.solve((0, 30), times=times, regimen=reg, params={"CL": ser}, backend=backend,
+                  **TOL)  # fmt: skip
+    y_star = trough(100, 0.2, 12)
+    assert s["A"][0] == pytest.approx(y_star, rel=1e-7)
+    assert s["A"][1] == pytest.approx((y_star + 100) * np.exp(-0.3 * 3), rel=1e-7)
+    ref = _from_steady(one, reg, {"CL": ser}, [y_star], 30, times[1:], backend)
+    np.testing.assert_allclose(s["A"][1:], ref["A"], rtol=1e-7)
+    if backend == "jax":
+        sim = one.simulator(outputs=["A"], **TOL)
+        f = sim.function(tq.Scenario(regimen=reg, times=times, params={"CL": ser}), wrt=["V"])
+
+        def closed(x):
+            return np.array([trough(100, 2 / x[0], 12)])
+
+        out = np.asarray(f(f.x0)["A"])
+        np.testing.assert_allclose(out, s["A"], rtol=1e-7)
+        J = np.asarray(jax.jacfwd(lambda x: f(x)["A"])(f.x0))[:1]
+        np.testing.assert_allclose(J, _fd(closed, f.x0), rtol=1e-5)
