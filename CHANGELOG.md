@@ -50,7 +50,8 @@ versioning; `0.x` releases may change the API.
   functions with derivatives with respect to the other parameters, in batches and in
   scenario JSON; returned over time, and the ledger balances. Refused for a parameter read
   once per run, set by an event or given per cell; the native backend and stacked batches
-  refuse it for now.
+  refuse it for now. A simulator function with such a parameter in `wrt` is refused when
+  it is built (derivatives with respect to a series' values are not supported yet).
   [Simulation](https://tenqsp.github.io/tenqsp/guide/simulation/#parameters-over-time-tqseries).
 
 ## [0.9.5] — 2026-12-05

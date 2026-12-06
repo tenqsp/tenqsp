@@ -195,7 +195,9 @@ for one that an event sets, and for one with a value per cell of a field. The in
 conditions read the value at the start time, and a
 [dose at steady state](doses.md#steady-state-doses-and-resets) the value at its time. The
 native backend and stacked batches do not take a series yet; use `backend="jax"` and the
-default batch.
+default batch. A parameter given over time cannot be in a simulator function's `wrt`: the
+series sets it at every time, so `sim.function` refuses it when it is built (derivatives
+with respect to a series' values are not supported yet).
 [Tutorial 14](../tutorials/14_troughs_and_covariates.ipynb) follows a creatinine clearance
 that falls over five days of dosing, under the three conventions.
 

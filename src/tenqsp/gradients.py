@@ -787,6 +787,28 @@ def _entries(cm) -> dict[str, int]:
     return out
 
 
+def _refuse_series_wrt(scenario, wrt) -> None:
+    """A parameter in ``wrt`` that a scenario gives over time (``tq.series``) is refused: the
+    series sets it at every time, so a derivative with respect to it is not defined."""
+    from tenqsp.series import series
+
+    many = isinstance(scenario, list | tuple)
+    scenarios = list(scenario) if many else [scenario]
+    names = [wrt] if isinstance(wrt, str) else list(wrt)
+    base = [re.split(r"\s*\[", w.strip())[0] for w in names if isinstance(w, str)]
+    for i, sc in enumerate(scenarios):
+        params = getattr(sc, "params", None) or {}
+        for name in base:
+            if isinstance(params.get(name), series):
+                who = f"scenario {i + 1} ({_label(sc)})" if many else "this scenario"
+                raise ValueError(
+                    f"wrt: '{name}' is given over time (tq.series) in {who}, so its "
+                    "derivative is not defined here. Derivatives with respect to a series' "
+                    "values are not supported yet; leave it out of wrt, or give it as one "
+                    "number."
+                )
+
+
 def _resolve(cm, wrt, regimen) -> tuple[tuple[str, ...], list[tuple]]:
     """The names in ``wrt``, expanded (``"k"`` -> ``"k[S]"``, ``"k[R]"``), and where each
     goes: ``("theta", i)``, ``("dose", j, "amount"|"time")`` or ``("infusion", j, what)``."""
@@ -1346,6 +1368,7 @@ def function(
     """See ``function``."""
     from tenqsp import steady_function as sf
 
+    _refuse_series_wrt(scenario, wrt)
     if isinstance(scenario, list | tuple):
         scenario = _model_doses_as_regimens(sim, list(scenario), wrt)
     else:
