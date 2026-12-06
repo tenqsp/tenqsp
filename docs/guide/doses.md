@@ -432,14 +432,15 @@ observable conc = A/V
 ss_reg = tq.bolus("A", 100, start=0, every=12, n=3, steady=True)
 print(ss_reg)                             # the first dose "at steady state (every 12)"
 s_ss = one.solve((0, 36), times=[tq.before(0), 0, tq.before(12), 12, 36], regimen=ss_reg)
-print(s_ss["A"].round(2))                 # [0. 109.98 9.98 109.98 9.98]
+print(s_ss["A"].round(2))                 # [9.98 109.98 9.98 109.98 9.98]
 k = 0.2
-assert np.isclose(s_ss["A"][2], 100 * np.exp(-12 * k) / (1 - np.exp(-12 * k)), rtol=1e-5)
+assert np.isclose(s_ss["A"][0], 100 * np.exp(-12 * k) / (1 - np.exp(-12 * k)), rtol=1e-5)
 print(s_ss.ledger.table("A"))             # the steady state booked as "steady state"
 ```
 
-`tq.before(0)` reads the state before the steady state replaced it (here the starting
-values, 0); `0` reads it after, with the dose. `n` is the number of doses as usual; left out,
+The steady state stands for the dosing history (the dose given every 12 for ever), so
+`tq.before(0)` reads the steady state just before the dose there, the trough; `0` reads it
+after, with the dose. `n` is the number of doses as usual; left out,
 the regimen is one dose at steady state.
 
 **`steady="add"`** (SS=2) adds the steady state to the state there instead of replacing
@@ -450,7 +451,7 @@ linear model whose starting values are its own baseline (a PK model starting emp
 ```python
 add = tq.bolus("A", 50, times=[0]) + tq.bolus("A", 100, start=24, every=12, steady="add")
 s_add = one.solve((0, 30), times=[tq.before(24), 24], regimen=add)
-print(s_add["A"].round(2))                # [0.41 110.39]: 50 e^-4.8, then + 9.98 + 100
+print(s_add["A"].round(2))                # [10.39 110.39]: 50 e^-4.8 + 9.98, then + 100
 ```
 
 **`tq.reset(at=t)`** (EVID 3) puts the state back to the run's starting values (the model's
@@ -469,7 +470,10 @@ The rules:
 - **The order at one time**: the reset, then a steady state replacing the state, then a
   steady state added, then the doses there (the steady dose among them).
 - **Outputs at that time** read the state after it, as at a dose. `tq.before(t)` and
-  `at_dose="before"` read the state before (at the start of the run, its starting values).
+  `at_dose="before"` read it before the doses there: at a steady state, the steady state
+  (the trough before the steady dose; added to the state there for `"add"`), also when a
+  reset comes first; at a reset alone, the state before the reset (at the start of the run,
+  its starting values).
 - **What is forgotten**: doses given before a reset or a replacing steady state, including
   the rest of an infusion running then and a dose whose lag has not brought it in yet.
   Before an added steady state such a dose is refused, since it would have to be kept.

@@ -122,7 +122,7 @@ def test_bolus_steady_trough_peak_and_later_dose(one, backend):
     s = one.solve((0, 48), times=times, regimen=reg, backend=backend, **TOL)
     tr = trough(D, k, tau)
     pk = tr + D
-    want = [0, pk, pk * np.exp(-6 * k), tr, pk, pk, pk * np.exp(-6 * k),
+    want = [tr, pk, pk * np.exp(-6 * k), tr, pk, pk, pk * np.exp(-6 * k),
             pk * np.exp(-12 * k), pk * np.exp(-24 * k)]  # fmt: skip
     np.testing.assert_allclose(s["A"], want, rtol=1e-7, atol=1e-9)
     assert s.stats["steady_cycles"] > 0
@@ -140,7 +140,7 @@ def test_steady_later_forgets_earlier_doses(one, backend):
                   backend=backend, **TOL)  # fmt: skip
     before = 50 * np.exp(-24 * k) + 50 * np.exp(-19 * k)
     tr = trough(D, k, tau)
-    want = [50, 50 * np.exp(-20 * k) + 50 * np.exp(-15 * k), before, tr + D,
+    want = [50, 50 * np.exp(-20 * k) + 50 * np.exp(-15 * k), tr, tr + D,
             (tr + D) * np.exp(-6 * k), (tr + D) * np.exp(-4 * k) * np.exp(-12 * k) + D *
             np.exp(-4 * k)]  # fmt: skip
     np.testing.assert_allclose(s["A"], want, rtol=1e-7)
@@ -155,7 +155,7 @@ def test_steady_add_superposes(one, backend):
     s = one.solve((0, 30), times=[tq.before(24), 24, 30], regimen=reg, backend=backend, **TOL)
     tr = trough(D, k, tau)
     old = 50 * np.exp(-24 * k)
-    np.testing.assert_allclose(s["A"], [old, old + tr + D, (old + tr + D) * np.exp(-6 * k)],
+    np.testing.assert_allclose(s["A"], [old + tr, old + tr + D, (old + tr + D) * np.exp(-6 * k)],
                                rtol=1e-7)  # fmt: skip
     balanced(s)
 
@@ -593,3 +593,63 @@ observable rate = kk*A
     r = sim2(sc2)
     for o in ("A", "rate"):
         np.testing.assert_allclose(np.asarray(f2(f2.x0)[o]), r[o], rtol=1e-6)
+
+
+# the row before the doses at a steady-state time reads the steady state (it stands for the
+# dosing history); at a reset alone, the state before the reset
+_D, _TAU = 100.0, 12.0
+_BEFORE_ROWS = {
+    "SS1 at t0": (
+        tq.bolus("A", _D, start=0, every=_TAU, n=2, steady=True),
+        (tq.before(0), 0, tq.before(12)),
+        lambda k: [trough(_D, k, _TAU), trough(_D, k, _TAU) + _D, trough(_D, k, _TAU)],
+    ),
+    "SS1 later": (
+        tq.bolus("A", 50, times=[0, 5]) + tq.bolus("A", _D, start=24, every=_TAU, steady=True),
+        (20, tq.before(24), 24),
+        lambda k: [50 * np.exp(-20 * k) + 50 * np.exp(-15 * k), trough(_D, k, _TAU),
+                   trough(_D, k, _TAU) + _D],
+    ),
+    "SS2 later": (
+        tq.bolus("A", 50, times=[0]) + tq.bolus("A", _D, start=24, every=_TAU, steady="add"),
+        (tq.before(24), 24),
+        lambda k: [50 * np.exp(-24 * k) + trough(_D, k, _TAU),
+                   50 * np.exp(-24 * k) + trough(_D, k, _TAU) + _D],
+    ),
+    "reset and SS1": (
+        tq.bolus("A", 50, times=[0]) + tq.reset(at=24)
+        + tq.bolus("A", _D, start=24, every=_TAU, steady=True),
+        (tq.before(24), 24),
+        lambda k: [trough(_D, k, _TAU), trough(_D, k, _TAU) + _D],
+    ),
+    "reset alone": (
+        tq.bolus("A", 50, times=[0]) + tq.reset(at=24) + tq.bolus("A", _D, times=[24]),
+        (tq.before(24), 24),
+        lambda k: [50 * np.exp(-24 * k), _D],
+    ),
+}  # fmt: skip
+
+
+@pytest.mark.parametrize("case", list(_BEFORE_ROWS))
+def test_row_before_the_dose_at_a_steady_state(one, case):
+    reg, times, closed_k = _BEFORE_ROWS[case]
+    want = closed_k(0.2)
+    for backend in BACKENDS:
+        s = one.solve((0, 30), times=list(times), regimen=reg, backend=backend, **TOL)
+        np.testing.assert_allclose(s["A"], want, rtol=1e-7, err_msg=backend)
+        balanced(s)
+        i = next(j for j, t in enumerate(times) if type(t) not in (int, float))
+        t_cut = float(times[i])  # the first row read before the doses: both rows there
+        both = one.solve((0, 30), times=[t_cut], regimen=reg, at_dose="both", backend=backend,
+                         **TOL)  # fmt: skip
+        np.testing.assert_allclose(both["A"], want[i : i + 2], rtol=1e-7, err_msg=backend)
+        balanced(both)
+    sim = one.simulator(outputs=["A"], **TOL)
+    f = sim.function(tq.Scenario(regimen=reg, times=times), wrt=["CL", "V"])
+
+    def closed(x):
+        return np.array(closed_k(x[0] / x[1]))
+
+    np.testing.assert_allclose(np.asarray(f(f.x0)["A"]), closed(f.x0), rtol=1e-7)
+    J = np.asarray(jax.jacfwd(lambda x: f(x)["A"])(f.x0))
+    np.testing.assert_allclose(J, _fd(closed, f.x0), rtol=1e-5, atol=1e-7)

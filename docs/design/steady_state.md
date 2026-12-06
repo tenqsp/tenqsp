@@ -57,8 +57,10 @@ rate centr = R1
 **Pieces.** After a reset or an SS=1 replacement at `t` the run does not depend on the
 state before `t`. A run is cut at those times into consecutive pieces; each piece is an
 ordinary run from a given starting state (`initial`), and the pieces' outputs, ledgers and
-event lists are joined. A row before the doses at a cut time (`at_dose`) reads the end of
-the piece before. An SS=2 addition starts the next piece from the previous piece's end plus
+event lists are joined. A row before the doses at a cut time (`at_dose`, `tq.before`) reads,
+at a steady state, the steady state (it stands for the dosing history: the trough before the
+steady dose), with an added one on top; at a reset alone, the end of the piece before.
+An SS=2 addition starts the next piece from the previous piece's end plus
 the steady state. The backends are unchanged except that the starting state becomes an input
 with a tangent (below). In a batch every piece is one more run.
 
@@ -90,8 +92,11 @@ parameter, as a lag moves a dose (`arrive` in `jax_backend`), with derivatives.
   (one dose at steady state).
 - **Plan** (`steady.make_plan`): cuts at the resets and steady doses in `[t0, t1]`; a piece
   per stretch, holding the doses *given* in it (flags dropped); output rows assigned by
-  `output_rows` with the cut times counted as dose times. A before-row at a cut reads the end
-  of the piece before (the starting values for a cut at `t0`). A cut at the last output time
+  `output_rows` with the cut times counted as dose times. A before-row at a steady-state cut
+  is read at the start of the cut's own piece, before its doses (the steady state, or the
+  state with the added one; also after a reset at the same time); at a reset alone it reads
+  the end of the piece before (the starting values for a cut at `t0`). The jump is booked at
+  the cut before those rows, so the ledger closes. A cut at the last output time
   gets a short solve read only at its start. Each piece but the last has an extra
   before-row at its end (its end state), dropped from the output.
 - **Edges decided.** Doses given before a reset or SS=1 are forgotten: the rest of an infusion

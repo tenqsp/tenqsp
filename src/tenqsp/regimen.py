@@ -232,8 +232,10 @@ def bolus(
     ``steady=True`` (NONMEM's SS=1): at the first time the state is replaced by the steady
     state this dose reaches when given every ``every`` forever (just before a dose), then
     the doses go on; what came before is forgotten. ``steady="add"`` (SS=2): that steady
-    state, minus the run's starting values, is added to the state there instead. With
-    ``steady``, ``n`` may be left out (one dose, at steady state)."""
+    state, minus the run's starting values, is added to the state there instead. The steady
+    state stands for the dosing history: an output read just before the dose there
+    (``tq.before``) is its trough. With ``steady``, ``n`` may be left out (one dose, at
+    steady state)."""
     name, where = _target(target)
     shape = _shape_text(shape)
     mode = _steady_mode(steady, times, every, "bolus")

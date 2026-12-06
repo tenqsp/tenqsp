@@ -16,9 +16,12 @@ starting from ``y`` just before the steady dose(s), giving them, with the parame
 tolerances, allowing for how slowly they converge (and jumping ahead along a steady rate of
 convergence); after ``MAX_CYCLES`` cycles it is an error.
 
-Output rows exactly at a cut time read the state after the cut (as after a dose); rows read
-before the doses there (``at_dose="before"``, ``tq.before``) read the end of the piece before
-(at the start of the run, its starting values). Doses given before a reset or a replacing
+Output rows exactly at a cut time read the state after the cut and the doses there (as after
+a dose). Rows read before the doses there (``at_dose="before"``, ``tq.before``) read, at a
+steady state, the steady state itself (it stands for the dosing history: the trough before
+the steady dose is the steady trough), with an added one on top of the state there; at a
+reset alone, the state before the reset (the end of the piece before; at the start of the
+run, its starting values). Doses given before a reset or a replacing
 steady state are forgotten, including the rest of an infusion running then and a dose whose
 lag has not brought it in yet; before an added steady state such a dose is refused.
 
@@ -225,12 +228,17 @@ def make_plan(cm, regimen, t0, t1, times, at_dose, th, over_time) -> Plan:
     dose_times = [x for x in arrivals if x <= t1] + [c.time for c in cuts]
     t_rows, before_rows = output_rows(t_req, before_req, at_dose, dose_times)
 
-    cut_t0 = bool(cuts) and cuts[0].time == t0
+    # a row before the doses at a cut: at a steady state, the steady state (it stands for
+    # the dosing history, so the trough before the dose is the steady trough): read at the
+    # start of the cut's own piece; at a reset alone, the state before it: the end of the
+    # piece before (at t0, the starting values)
+    reset_only = {c.time for c in cuts if not (c.replace or c.add)}
     starts_a = np.asarray(starts)
     owner = np.searchsorted(starts_a, t_rows, side="right") - 1
-    at_start = before_rows & (owner >= 1) & (t_rows == starts_a[np.maximum(owner, 0)])
+    at_reset = np.array([t in reset_only for t in t_rows.tolist()], dtype=bool)
+    at_start = before_rows & at_reset & (owner >= 1) & (t_rows == starts_a[np.maximum(owner, 0)])
     owner = np.where(at_start, owner - 1, owner)
-    base = before_rows & (t_rows == t0) & cut_t0
+    base = before_rows & at_reset & (t_rows == t0)
     pieces = []
     for k, a in enumerate(starts):
         last = k == len(starts) - 1
