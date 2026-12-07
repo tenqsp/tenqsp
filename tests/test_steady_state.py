@@ -411,6 +411,7 @@ def test_second_derivatives_match_differences(oral, regimen):
     np.testing.assert_allclose(H, H.T, rtol=1e-8, atol=1e-10 * np.abs(H).max())
 
 
+@pytest.mark.slow  # forward over linearize through the pieces: a long compile
 def test_second_derivatives_through_linearize(oral):
     """Forward over jax.linearize (as a fit builds each unit's quadratic predictions) gives
     the same second derivatives as jax.jacfwd twice, for a batch through a steady state."""

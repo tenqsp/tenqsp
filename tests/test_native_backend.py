@@ -275,6 +275,7 @@ def pieced():
             for i, r in enumerate(regs)]  # fmt: skip
 
 
+@pytest.mark.slow  # three native solvers to compile (1, 3 and 5 directions)
 def test_steady_state_and_resets():
     """The cycles to a steady state and the run that gives its derivatives (by the implicit
     function theorem) solved natively: values, steps and forward derivatives as the JAX
