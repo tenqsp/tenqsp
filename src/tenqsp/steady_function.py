@@ -691,10 +691,10 @@ def _impl_for(cm, outputs, p: int, n_states: int):
         rp, rl = data["rows_p"], data["rows_l"]
         real = jnp.isfinite(data["t_out"])
         Y = jnp.where(real[:, None], Ys[rp, rl], Ys[rp[0], rl[0]])
-        S = jnp.where(real[:, None, None], Ss[rp, rl], 0.0) / size[None, :, None]
+        S = jnp.where(real[:, None, None], Ss[rp, rl], 0.0) / size[None, :p, None]
         TH = THs[rp, rl]
         THD = jnp.where(real[:, None, None] & jnp.isfinite(THDs[rp, rl]), THDs[rp, rl], 0.0)
-        THD = THD / size[None, :, None]
+        THD = THD / size[None, :p, None]
         return Y, S, TH, THD, status, most
 
     def finish(x, data, Y, TH, status, most):
