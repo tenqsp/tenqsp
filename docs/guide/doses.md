@@ -622,8 +622,12 @@ f_ss = sim_ss.function(tq.Scenario(regimen=ss_reg, times=[tq.before(12)]), wrt=[
 print(jax.jacfwd(lambda x: f_ss(x)["conc"])(f_ss.x0))   # [[-1.3167  0.1636]]
 ```
 
-Not yet: reverse derivatives (`derivatives="reverse"`), second derivatives, the native
-backend and stacked batches refuse these regimens with the reason; derivatives through a
+Second derivatives (`jax.hessian`, or `jax.jacfwd` of `jax.grad`) work through a steady
+state and a reset: the steady state's derivative comes from the implicit function theorem, and
+differentiating it again gives the exact second derivatives.
+
+Not yet: reverse derivatives (`derivatives="reverse"`), the native backend and stacked batches
+refuse these regimens with the reason; derivatives through a
 steady state of a model with more than 500 states are refused too. A dose time in `wrt`
 moves within its piece of the run only: a dose given at a reset or steady-state time cannot
 move, and one moved across such a time gives NaN (`f.status` says why).
