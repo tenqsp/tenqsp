@@ -556,6 +556,29 @@ def test_function_without_derivatives(one):
         jax.grad(lambda x: f(x)["A"][0])(f.x0)
 
 
+@pytest.mark.parametrize(
+    "regimen",
+    [
+        tq.bolus("depot", 100, start=0, every=12, steady=True),
+        tq.bolus("depot", 100, times=[0]) + tq.reset(at=24) + tq.bolus("depot", 50, times=[24]),
+    ],
+    ids=["steady", "reset"],
+)
+def test_function_without_derivatives_several_parameters(oral, regimen):
+    """derivatives=False with more than one parameter in wrt gives the values it gives with
+    derivatives, to the tolerance (the steps differ: with derivatives, they are controlled
+    too)."""
+    sim = oral.simulator(outputs=["centr"], **TOL)
+    sc = tq.Scenario(regimen=regimen, times=(1, 12, 30))
+    plain = sim.function(sc, wrt=["ka", "CL", "V"], derivatives=False)
+    full = sim.function(sc, wrt=["ka", "CL", "V"])
+    np.testing.assert_allclose(np.asarray(plain(plain.x0)["centr"]),
+                               np.asarray(full(full.x0)["centr"]), rtol=1e-6)  # fmt: skip
+    batch = sim.function([sc, sc], wrt=["ka", "CL", "V"], derivatives=False)
+    np.testing.assert_allclose(np.asarray(batch(batch.x0)["centr"])[1],
+                               np.asarray(full(full.x0)["centr"]), rtol=1e-6)  # fmt: skip
+
+
 # --------------------------------------------------------------------------- batches
 
 
