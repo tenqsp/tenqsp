@@ -573,7 +573,11 @@ The rules:
   the rest of an infusion running then and a dose whose lag has not brought it in yet.
   Before an added steady state such a dose is refused, since it would have to be kept.
 - **The steady state** uses the parameters as they are at its time, and the model's lags and
-  bioavailabilities. It is found by repeating dosing intervals until two in a row end in the
+  bioavailabilities. A parameter given over time
+  ([`tq.series`](simulation.md#parameters-over-time-tqseries)) is held at its value at that
+  time, as NONMEM uses the SS record's own values: the repeated intervals stand for a
+  history with the parameters constant. After that time the run follows the series. The
+  steady state is found by repeating dosing intervals until two in a row end in the
   same state within the tolerances (allowing for how slowly they converge, and jumping ahead
   when they converge at a steady rate); `sol.stats["steady_cycles"]` counts them. No steady
   state after 1,000 intervals is an error.
@@ -583,8 +587,7 @@ The rules:
   interval (with `duration="model"` or `rate="model"`, at the duration the model gives), or
   a lag (plus the infusion's duration) longer than it; two steady doses at one
   time with different intervals; a model with [events](events.md) (the cycles would have to
-  replay them); a parameter given over time (`tq.series`) that changes within the first
-  interval.
+  replay them).
 
 In a model file the same doses are written `dose A at t=0 to 24 every 12: 100 steady` (or
 `steady add`) and `reset at t=24`.

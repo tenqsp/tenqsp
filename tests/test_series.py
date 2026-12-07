@@ -170,3 +170,32 @@ def test_with_rows_before_a_dose(backend, kind):
     out = f(jnp.asarray(f.x0))
     np.testing.assert_allclose(out["A"], s["A"], rtol=1e-8)
     np.testing.assert_allclose(out["kk"], k.at(times), rtol=1e-12)
+
+
+@pytest.mark.parametrize("steady", [False, True])
+def test_wrt_a_parameter_given_over_time_is_refused(steady):
+    """A derivative with respect to a parameter that the scenario gives over time is not
+    defined (the series sets it at every time): refused when the function is built, for one
+    scenario, a list of them (also stacked or native) and sensitivities; the other
+    parameters are still fine."""
+    m = tq.Model.from_text(MODEL)
+    sim = m.simulator(outputs=["A"], **TIGHT)
+    reg = tq.bolus("A", 100, start=0, every=12, n=2, steady=True) if steady else tq.Regimen()
+    ser = tq.Scenario(times=T, params={"CL": SERIES["next"]}, regimen=reg)
+    flat = tq.Scenario(times=T, params={"CL": 1.5}, regimen=reg, name="flat")
+    with pytest.raises(ValueError, match=r"'CL' is given over time \(tq.series\) in this scenario"):
+        sim.function(ser, wrt=["V", "CL"])
+    with pytest.raises(ValueError, match="not supported yet"):
+        sim.function(ser, wrt="CL", derivatives=False)
+    with pytest.raises(ValueError, match="given over time"):
+        sim.sensitivity(ser, wrt=["CL"])
+    named = ser.replace(name="falling")
+    for kw in ({}, {"batch": "stacked"}, {"backend": "native"}):
+        with pytest.raises(
+            ValueError, match=r"'CL' is given over time .* scenario 2 \('falling'\)"
+        ):
+            sim.function([flat, named], wrt=["CL"], **kw)
+    # a list where no scenario gives it over time, and the other parameters, still work
+    sim.function([flat, flat], wrt=["CL"], check=False)
+    f = sim.function(ser, wrt=["V"])
+    np.testing.assert_allclose(np.asarray(f(f.x0)["A"]), sim(ser)["A"], rtol=1e-7)

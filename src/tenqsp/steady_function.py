@@ -112,6 +112,7 @@ def _local(regimen: Regimen, keep) -> tuple[Regimen, list[int], list[int]]:
 
 def _layout(sim, cm, sc, wrt) -> _Layout:
     from tenqsp.gradients import _resolve, _x0
+    from tenqsp.series import frozen
     from tenqsp.series import split as series_split
     from tenqsp.simulate import _ModelDoses
 
@@ -129,11 +130,10 @@ def _layout(sim, cm, sc, wrt) -> _Layout:
     t0 = 0.0 if sc.start is None else float(sc.start)
     t1 = float(sc.times[-1])
     params = sc.params or None
-    plain, over_time = series_split(cm, params, t0)
+    plain, _ = series_split(cm, params, t0)
     th = np.array(cm._th(cm.theta(plain)))
     cm.check_values(th)
-    plan = st.make_plan(cm, regimen, t0, t1, list(sc.times), opts.get("at_dose", "after"), th,
-                        over_time)  # fmt: skip
+    plan = st.make_plan(cm, regimen, t0, t1, list(sc.times), opts.get("at_dose", "after"), th)
     names, where = _resolve(cm, wrt, regimen)
     cut_times = {p.cut.time for p in plan.pieces if p.cut is not None}
     for name, w in zip(names, where, strict=True):
@@ -149,7 +149,7 @@ def _layout(sim, cm, sc, wrt) -> _Layout:
     init = sc.initial_vector(cm)
     init = np.full(n, np.nan) if init is None else init
 
-    def prepare(a, b, times, reg):
+    def prepare(a, b, times, reg, params=params):
         return jb._prepare(cm, (a, b), times, params, None, "BDF", rtol, atol, max_step, False,
                            reg, init, max_steps=max_steps, at_dose="after")  # fmt: skip
 
@@ -175,8 +175,10 @@ def _layout(sim, cm, sc, wrt) -> _Layout:
             if events:
                 ids = {id(e) for e in events}
                 reg_s, lb, li = _local(regimen, lambda e, ids=ids: id(e) in ids)
+                # the cycles: every parameter as it is at the cut (series held there)
                 into.append((prepare(cut.time, cut.time + cut.interval,
-                                     [cut.time + cut.interval], reg_s),
+                                     [cut.time + cut.interval], reg_s,
+                                     frozen(params, cut.time)),
                              _translate(where, regimen, lb, li), reg_s))  # fmt: skip
                 use.append(True)
             else:
@@ -382,10 +384,10 @@ def _plan_pieces(sim, cm, sc):
     if not isinstance(sc.regimen, Regimen) or sc.times is None or not sc.regimen.cuts:
         return []
     t0 = 0.0 if sc.start is None else float(sc.start)
-    plain, over_time = series_split(cm, sc.params or None, t0)
+    plain, _ = series_split(cm, sc.params or None, t0)
     th = np.array(cm._th(cm.theta(plain)))
     return st.make_plan(cm, sc.regimen, t0, float(sc.times[-1]), list(sc.times),
-                        sim.options.get("at_dose", "after"), th, over_time).pieces  # fmt: skip
+                        sim.options.get("at_dose", "after"), th).pieces  # fmt: skip
 
 
 def _label(sc) -> str:
