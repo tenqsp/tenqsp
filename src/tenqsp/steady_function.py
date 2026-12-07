@@ -10,7 +10,9 @@ scenarios of different shapes (plain ones among them) share one build and one ``
 call. The steady state is a ``jax.lax.while_loop`` of cycles (the rule of ``steady``); its
 derivatives come from the implicit function theorem, ``dy*/dx = (I - Phi_y)^-1 Phi_x``, with
 ``Phi_y`` and ``Phi_x`` from one forward-sensitivity run over an interval (``n + p``
-directions). Derivatives are forward only.
+directions); the steady state is given that derivative by one Newton step from a
+first-order start (exact to second order, plain JAX), so a second derivative differentiates
+the run, ``D`` included, forward. Derivatives are forward only.
 """
 
 from __future__ import annotations
@@ -531,11 +533,24 @@ def _impl_for(cm, outputs, p: int, n_states: int):
         dot = jax.vmap(lambda e: jax.jvp(moved, (x,), (e,))[1])(jnp.diag(size))
         return {k: jnp.where(jnp.isfinite(v), v, 0.0) for k, v in dot.items()}
 
+    def phi(x, dk, y, size):
+        """One run over an interval from ``y`` with p + n directions: the state at its end
+        ``Phi(x, y)`` (n,), ``Phi_x`` (n, p, along the directions of the sizes) and
+        ``Phi_y`` (n, n), and the run's status and steps."""
+        args_x, _ = _inputs(x, dk, False)
+        dot = directions(x, dk, size)
+        dot = {k: jnp.concatenate([v, jnp.zeros((n, *v.shape[1:]))]) for k, v in dot.items()}
+        dot["y_start"] = jnp.concatenate([jnp.zeros((p, n)), jnp.eye(n)])
+        out = prog_pn(**{**args_x, "y_start": y}, dot=dot)
+        S = out["ys"][0, n:].reshape(p + n, n)
+        return out["ys"][0, :n], S[:p].T, S[p:].T, out["status"], out["most_steps"]
+
     def steady(x, dk, y_from, enabled, size):
         """The steady state of the run ``dk`` (one interval), from ``y_from``: (y*, its p
         directions (p, n), status, most steps)."""
         args, _ = _inputs(jax.lax.stop_gradient(x), dk, False)
         rtol, atol = args["rtol"], args["atol"][:n]
+        y_from = jax.lax.stop_gradient(y_from)  # y*'s derivative comes from the Newton step
 
         def cycle(y):
             out = prog0(**{**args, "y_start": y})
@@ -588,18 +603,24 @@ def _impl_for(cm, outputs, p: int, n_states: int):
         y = c["y"]
         if not p:
             return y, jnp.zeros((0, n)), status, c["most"]
-        # Phi_x and Phi_y from one run of p + n directions at the steady state
-        args_x, _ = _inputs(x, dk, False)
-        dot = directions(x, dk, size)
-        dot = {k: jnp.concatenate([v, jnp.zeros((n, *v.shape[1:]))]) for k, v in dot.items()}
-        dot["y_start"] = jnp.concatenate([jnp.zeros((p, n)), jnp.eye(n)])
-        out = prog_pn(**{**args_x, "y_start": y}, dot=dot)
-        S = out["ys"][0, n:].reshape(p + n, n)
-        J_x, J_y = S[:p].T, S[p:].T  # (n, p), (n, n)
-        D = jnp.linalg.solve(jnp.eye(n) - J_y, J_x).T  # (p, n): along each direction
+        # The derivatives by the implicit function theorem, D = (I - Phi_y)^-1 Phi_x, made
+        # exact to second order without a custom rule: from y0, the steady state moved by
+        # D0 dx (right to first order), one Newton step on y = Phi(x, y) is right to second
+        # order; it is plain JAX, so every transformation (jvp, linearize, vmap) sees it.
+        # At x itself the step only polishes y within the tolerances.
+        xs, ys = jax.lax.stop_gradient(x), jax.lax.stop_gradient(y)
+        _, Jx0, Jy0, s0, m0 = phi(xs, dk, ys, size)
+        D0 = jax.lax.stop_gradient(jnp.linalg.solve(jnp.eye(n) - Jy0, Jx0))  # (n, p)
+        y0 = ys + D0 @ ((x - xs) / size)
+        y_end, J_x, J_y, s1, m1 = phi(x, dk, y0, size)
+        A = jnp.eye(n) - J_y
+        y1 = y0 + jnp.linalg.solve(A, y_end - y0)
+        D = jnp.linalg.solve(A, J_x).T  # (p, n): along each direction
+        y = jnp.where(enabled, y1, y)
         D = jnp.where(enabled, D, 0.0)
-        status = jnp.where(out["status"] != OK, out["status"], status)
-        return y, D, status, jnp.maximum(c["most"], out["most_steps"])
+        s_phi = jnp.where(s0 != OK, s0, s1)
+        status = jnp.where(s_phi != OK, s_phi, status)
+        return y, D, status, jnp.maximum(c["most"], jnp.maximum(m0, m1))
 
     def crossing(args, t1, succ):
         """A dose of this piece moved past its end, where a cut follows (BAD_REGIMEN)."""
@@ -723,7 +744,6 @@ def _impl_for(cm, outputs, p: int, n_states: int):
     @states.defjvp
     def states_jvp(primals, tangents):
         x, data = primals
-        x = jax_order.refuse(x, _SECOND)
         Y, S, TH, THD, status, most = solve(x, data)
         S = jax_order.forward_only(S, _FORWARD_SECOND)
         dY = jnp.einsum("tpn,p->tn", S, tangents[0])
@@ -737,9 +757,3 @@ def _impl_for(cm, outputs, p: int, n_states: int):
 
     cm._lazy[key] = impl
     return impl
-
-
-_SECOND = (
-    "Second derivatives of a run with resets or steady-state doses are not available yet; "
-    "differentiate it once (jax.grad, jax.jacfwd)."
-)

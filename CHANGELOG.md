@@ -29,12 +29,13 @@ versioning; `0.x` releases may change the API.
   values, with a dose at the same time given after it (EVID 4). `regimen_from_table` and
   `regimens_from_table` now read SS 1 and 2 with II (and ADDL), EVID 3 and EVID 4. On the
   scipy and JAX backends, in scenarios and their JSON, batches and simulator functions with
-  forward derivatives (through the steady state by the implicit function theorem); the
+  forward derivatives (through the steady state by the implicit function theorem) and
+  second derivatives (`jax.hessian`, differentiating those forward); the
   ledger books them as `reset` and `steady state`. The steady state uses the parameters as
   they are at its time, a parameter given over time (`tq.series`) at its value there (as
   NONMEM uses the SS record's own values); the run after it follows the series. Refused with
-  the reason: reverse and second derivatives, the native backend and stacked batches, and a
-  model with events.
+  the reason: reverse derivatives, the native backend and stacked batches, and a model with
+  events.
   [Doses and regimens](https://tenqsp.github.io/tenqsp/guide/doses/#steady-state-doses-and-resets).
 - **Outputs just before a dose.** `at_dose="before"` (every output before the doses at its
   time) or `"both"` (two rows at each dose time, the trough then the peak), as a run or
