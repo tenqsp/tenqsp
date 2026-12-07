@@ -25,7 +25,9 @@
 # 2. a creatinine clearance given over time (`tq.series`), and what the three conventions
 #    for the values between measurements, `"next"` (NONMEM), `"previous"` (Monolix) and
 #    `"linear"`, do to the troughs;
-# 3. the troughs' derivatives with respect to the clearance model, the quantities a fit uses.
+# 3. the troughs' derivatives with respect to the clearance model, the quantities a fit uses;
+# 4. a patient already on the drug when the record starts: the first dose at steady state
+#    (NONMEM's `SS=1`), then a dose change.
 #
 # The doses are given as boluses (a 1 h infusion changes little here and keeps the closed
 # forms short). The patient is made up; the clearance model is the published one.
@@ -211,7 +213,69 @@ print("agree with central differences")
 # A larger `a` (more clearance per mL/min of creatinine clearance) lowers every trough, and
 # more so as they accumulate. A heavier patient has a larger volume: lower peaks but slower
 # elimination, so the troughs move little.
+
+# %% [markdown]
+# ## 4. Already on the drug: a dose at steady state
 #
+# Often the record starts with a patient who has been on the same regimen for days: the
+# first sample is a trough, and the doses before it are not in the data. Starting the model
+# empty would miss the accumulated drug. Instead the first dose is marked as given at
+# **steady state** (`steady=True`, NONMEM's `SS=1`): at that time the state is replaced by
+# the one the regimen reaches when given forever, just before a dose, and the regimen goes
+# on from there. Here the patient (kidney function unchanged, 100 mL/min) has been on 1 g
+# every 12 h, and the dose is lowered to 750 mg from 48 h:
+
+# %%
+stable = (tq.bolus("A", 1000, start=0, every=12, n=4, steady=True)
+          + tq.bolus("A", 750, start=48, every=12, n=6))  # fmt: skip
+print(stable)
+r = vanco.solve((0, 108), times=[tq.before(t) for t in dose_times], regimen=stable, **TIGHT)
+print("trough ", r["C"].round(2))
+
+# %% [markdown]
+# The trough before the first dose is already the steady-state trough of section 1,
+# `D/V · e^(-kτ) / (1 - e^(-kτ))` with τ = 12 h. After the change the troughs fall towards
+# three quarters of it, the gap shrinking by e^(-kτ) per dose:
+
+# %%
+T_ss = 1000 / V0 * np.exp(-12 * k0) / (1 - np.exp(-12 * k0))
+m = np.arange(10)
+closed = np.where(m <= 4, T_ss, 0.75 * T_ss + 0.25 * T_ss * np.exp(-12 * k0 * (m - 4)))
+assert np.max(np.abs(r["C"] - closed)) < 1e-7 * T_ss
+print(f"steady-state trough {T_ss:.2f} mg/L, after the change {0.75 * T_ss:.2f} mg/L")
+
+# %% [markdown]
+# In a model file the same first dose is written with `steady` after the amount:
+
+# %%
+on_drug = tq.Model.from_text(vanco.to_text() + "dose A at t=0 to 108 every 12: 1000 steady\n")
+r_file = on_drug.solve((0, 108), times=[tq.before(t) for t in dose_times], **TIGHT)
+assert np.allclose(r_file["C"], T_ss, rtol=1e-7)
+print([line for line in on_drug.to_text().splitlines() if line.startswith("dose")])
+
+# %% [markdown]
+# `steady="add"` (`steady add` in a file, NONMEM's `SS=2`) adds the steady state to what is
+# already there instead of replacing it, and `tq.reset(at=t)` (`reset at t=...`, `EVID 3`)
+# empties the model, as for a new course after a washout. The steady state is found by
+# repeating cycles until they repeat, so it works for any model, and its derivatives are
+# exact. Here the steady-state trough's derivative with respect to `a`, against the closed
+# form's:
+
+# %%
+f_ss = sim.function(tq.Scenario(times=[tq.before(0.0)], regimen=stable), wrt=["a"])
+d_ss = float(jax.jacfwd(lambda v: f_ss(v)["C"])(jnp.asarray(f_ss.x0))[0, 0])
+
+
+def trough_ss(a):
+    k = 0.06 * (a * 100 + 3.66) / V0
+    return 1000 / V0 * np.exp(-12 * k) / (1 - np.exp(-12 * k))
+
+
+fd_ss = (trough_ss(0.689 + h) - trough_ss(0.689 - h)) / (2 * h)
+assert abs(d_ss - fd_ss) < 1e-6 * abs(fd_ss)
+print(f"dC_ss/da = {d_ss:.3f} (central differences {fd_ss:.3f})")
+
+# %% [markdown]
 # ## Summary
 #
 # - `at_dose="both"` gives the trough and the peak at each dose time; `tq.before(t)` marks
@@ -219,7 +283,9 @@ print("agree with central differences")
 # - A covariate measured during a run is an ordinary parameter given as
 #   `tq.series(times, values, interpolate=)`: `"next"` as NONMEM, `"previous"` as Monolix,
 #   or `"linear"`. Every formula that reads it follows it.
-# - Simulator functions take both, with exact derivatives for fitting.
+# - A patient already on the drug starts at steady state: `steady=True` on the first dose
+#   (`steady` in a model file), `steady="add"` to add it, `tq.reset(at=t)` to empty the model.
+# - Simulator functions take all of these, with exact derivatives for fitting.
 #
 # Reference: Matzke GR, McGory RW, Halstenson CE, Keane WF. Pharmacokinetics of vancomycin in
 # patients with various degrees of renal function. *Antimicrob Agents Chemother*
