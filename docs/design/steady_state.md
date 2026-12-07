@@ -127,9 +127,18 @@ parameter, as a lag moves a dose (`arrive` in `jax_backend`), with derivatives.
   run of `p + n` directions at the steady state; refused above 500 states. A moved dose time
   past its piece's end (where a cut follows) gives `BAD_REGIMEN`; the time of a dose at a cut
   cannot be in `wrt`. Batches (`sim.batch`, JAX) group pieced scenarios by all their times.
-- **Refused for now:** reverse derivatives (`derivatives="auto"` picks forward), second
-  derivatives, `backend="native"`, `batch="stacked"`, `pre_run(until="steady")` with such a
-  regimen.
+- **Second derivatives.** The steady state gets its derivative from one Newton step on
+  `y = Phi(x, y)` from a first-order start (`y*` moved by `D0 dx`), exact to second order
+  and plain JAX, so `jax.hessian`, jvp over jvp and jvp over `jax.linearize` all apply.
+- **Native backend** (ADR 0011). `backend="native"` runs each piece with the native solver
+  (`native.program.native_run`, the JAX program's calling form) and each steady state in one
+  native call (`native_steady`, `bdf_template.steady_one`): the cycles with the same rule
+  (jumping ahead included), then one run of `p + n` directions from `y*`; the linear solve
+  for `D` and the Newton polish stay in JAX. First derivatives only (a second refuses with
+  the reason); refused, as for plain runs, for events, noise floors, series and model-set
+  infusions.
+- **Refused for now:** reverse derivatives (`derivatives="auto"` picks forward),
+  `batch="stacked"`, `pre_run(until="steady")` with such a regimen.
 
 ## As built (phase 2)
 

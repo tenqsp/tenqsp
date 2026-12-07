@@ -344,8 +344,6 @@ def test_function_refusals(one):
                      times=[1, 24])  # fmt: skip
     with pytest.raises(ValueError, match="derivatives='reverse' is not available"):
         sim.function(sc, wrt=["CL"], derivatives="reverse")
-    with pytest.raises(ValueError, match="backend='native' is not possible here"):
-        sim.function([sc, sc], wrt=["CL"], backend="native")
     with pytest.raises(ValueError, match="batch='stacked' is not possible here"):
         sim.function([sc, sc], wrt=["CL"], batch="stacked")
     with pytest.raises(ValueError, match="its time cannot move"):

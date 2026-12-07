@@ -34,6 +34,10 @@ STEADY_TEXT = f"no steady state within {st.MAX_CYCLES} dosing intervals"
 _PICKS = ("x_theta", "x_dose_amount", "x_dose_time", "x_inf_rate", "x_inf_amount",
           "x_inf_duration", "x_inf_start")  # fmt: skip
 _DROP = 2**30  # a slot index past every array (int32): a padded pick sets nothing ("drop")
+_NATIVE_SECOND = (
+    "The native backend carries first derivatives only: second derivatives (jax.hessian, "
+    "jax.jacfwd of a gradient) need backend='jax'."
+)
 
 
 def has_cuts(scenarios) -> bool:
@@ -46,8 +50,6 @@ def refuse_options(derivatives, record_room, batch, backend):
     why = "a regimen with steady-state doses or resets"
     if backend not in ("jax", "native"):
         raise ValueError(f"backend= is 'jax' (the default) or 'native', not {backend!r}.")
-    if backend == "native":
-        raise ValueError(f"backend='native' is not possible here: {why}; use backend='jax'.")
     if batch == "stacked":
         raise ValueError(f"batch='stacked' is not possible here: {why}. Use batch='vmap'.")
     if derivatives == "reverse":
@@ -231,7 +233,7 @@ class PiecedFunctionBatch:
         self._cm, self.model, self.outputs = cm, sim.model, sim.outputs
         self.scenarios = scenarios
         self.derivatives = derivatives
-        self.batch, self.backend, self.capacity, self.record_room = "vmap", "jax", 0, None
+        self.batch, self.backend, self.capacity, self.record_room = "vmap", backend, 0, None
         self._need = 0
         if (
             derivatives
@@ -266,7 +268,9 @@ class PiecedFunctionBatch:
             self.t[i, : lay.t_out.size] = lay.t_out
         self._T, self._mask = T, jnp.asarray(self.mask)
         p = len(self.names) if derivatives else 0
-        one = _impl_for(cm, self.outputs, p, n_states=cm.n_states)
+        if backend == "native":
+            _refuse_native(cm, derivatives, layouts)
+        one = _impl_for(cm, self.outputs, p, n_states=cm.n_states, backend=backend)
         key = ("pieced batch", one)
         if key not in cm._lazy:
             cm._lazy[key] = jax.jit(jax.vmap(one))
@@ -417,6 +421,22 @@ def _tolerances(data, rtol, atol, max_steps):
     return data
 
 
+def _refuse_native(cm, derivatives, layouts) -> None:
+    """``backend='native'`` where the native solver cannot run these pieces (raises), as
+    ``gradients.FunctionBatch`` refuses it for runs without cuts."""
+    from tenqsp.backends.native import program as native
+    from tenqsp.gradients import _model_set
+
+    runs = [t[0] for lay in layouts for g in (lay.runs, lay.phi_r, lay.phi_a) for t in g]
+    why = native.unsupported(cm, derivatives)
+    if why is None and any(getattr(run, "over_time", None) for run in runs):
+        why = "a parameter given over time (tq.series); use backend='jax'"
+    if why is None and any(_model_set(run) for run in runs):
+        why = "an infusion whose duration or rate the model sets; use backend='jax'"
+    if why is not None:
+        raise ValueError(f"backend='native' is not possible here: {why}.")
+
+
 # ------------------------------------------------------------------------------- layout
 
 
@@ -494,10 +514,12 @@ def _stack(cm, layouts):
 # ------------------------------------------------------------------------------ program
 
 
-def _impl_for(cm, outputs, p: int, n_states: int):
+def _impl_for(cm, outputs, p: int, n_states: int, backend: str = "jax"):
     """``impl(x, data) -> ({output: (R, ...)}, status, most steps)`` for one scenario laid
     out as pieces (``_stack``, one row of it); ``p`` directions of forward derivatives (0:
-    none). Built once per model structure, outputs and ``p``."""
+    none). Built once per model structure, outputs, ``p`` and backend: ``"native"`` solves
+    each run, and each steady state (its cycles and its run with directions) in one call,
+    with the native solver (ADR 0011), first derivatives only."""
     from tenqsp.gradients import (
         _FORWARD_SECOND,
         _REGIMEN,
@@ -507,14 +529,23 @@ def _impl_for(cm, outputs, p: int, n_states: int):
         _with_series,
     )
 
-    key = ("pieced function", tuple(outputs), p, jb.tier(cm))
+    key = ("pieced function", tuple(outputs), p, jb.tier(cm), backend)
     if key in cm._lazy:
         return cm._lazy[key]
     n = n_states
     geom = cm.geom
-    prog0 = jb._program(cm, ledger=False, model_doses=False)
-    prog_p = jb._program(cm, ledger=False, model_doses=False, forward=p) if p else None
-    prog_pn = jb._program(cm, ledger=False, model_doses=False, forward=p + n) if p else None
+    native = backend == "native"
+    if native:
+        from tenqsp.backends.native import program as nat
+
+        prog0 = nat.native_run(cm, 0)
+        prog_p = nat.native_run(cm, p) if p else None
+        prog_pn = None
+        nsteady = nat.native_steady(cm, p + n if p else 0)
+    else:
+        prog0 = jb._program(cm, ledger=False, model_doses=False)
+        prog_p = jb._program(cm, ledger=False, model_doses=False, forward=p) if p else None
+        prog_pn = jb._program(cm, ledger=False, model_doses=False, forward=p + n) if p else None
     outputs_of = _outputs_of(cm, outputs)
     events = bool(cm.events and cm.assigned_params)
 
@@ -551,6 +582,20 @@ def _impl_for(cm, outputs, p: int, n_states: int):
         args, _ = _inputs(jax.lax.stop_gradient(x), dk, False)
         rtol, atol = args["rtol"], args["atol"][:n]
         y_from = jax.lax.stop_gradient(y_from)  # y*'s derivative comes from the Newton step
+        if native:  # the cycles and the run with directions in one native call
+            dot = None
+            if p:
+                dot = directions(x, dk, size)
+                dot = {k: jnp.concatenate([v, jnp.zeros((n, *v.shape[1:]))])
+                       for k, v in dot.items()}  # fmt: skip
+                dot["y_start"] = jnp.concatenate([jnp.zeros((p, n)), jnp.eye(n)])
+            y, y_end, S, status, most, _ = nsteady(args, dot, y_from, enabled)
+            if not p:
+                return y, jnp.zeros((0, n)), status, most
+            A = jnp.eye(n) - S[p:].T  # I - Phi_y
+            y1 = y + jnp.linalg.solve(A, y_end - y)  # the Newton step's polish, as below
+            D = jnp.linalg.solve(A, S[:p].T).T
+            return jnp.where(enabled, y1, y), jnp.where(enabled, D, 0.0), status, most
 
         def cycle(y):
             out = prog0(**{**args, "y_start": y})
@@ -744,6 +789,8 @@ def _impl_for(cm, outputs, p: int, n_states: int):
     @states.defjvp
     def states_jvp(primals, tangents):
         x, data = primals
+        if native:
+            x = jax_order.refuse(x, _NATIVE_SECOND)
         Y, S, TH, THD, status, most = solve(x, data)
         S = jax_order.forward_only(S, _FORWARD_SECOND)
         dY = jnp.einsum("tpn,p->tn", S, tangents[0])

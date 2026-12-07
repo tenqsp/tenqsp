@@ -34,8 +34,12 @@ versioning; `0.x` releases may change the API.
   ledger books them as `reset` and `steady state`. The steady state uses the parameters as
   they are at its time, a parameter given over time (`tq.series`) at its value there (as
   NONMEM uses the SS record's own values); the run after it follows the series. Refused with
-  the reason: reverse derivatives, the native backend and stacked batches, and a model with
-  events.
+  the reason: reverse derivatives, stacked batches, and a model with events. With
+  `backend="native"` (a list of scenarios, forward or no derivatives) the cycles to each
+  steady state and the run that gives its derivatives are solved natively in one call:
+  values and first derivatives as the JAX backend's, at a fraction of its cost (a
+  population fit through steady-state doses about 35x faster); second derivatives there
+  need the JAX backend.
   [Doses and regimens](https://tenqsp.github.io/tenqsp/guide/doses/#steady-state-doses-and-resets).
 - **Outputs just before a dose.** `at_dose="before"` (every output before the doses at its
   time) or `"both"` (two rows at each dose time, the trough then the peak), as a run or
