@@ -30,10 +30,13 @@ Problems found in released versions, and their fixes, are a different list:
 - **Doses at steady state** (`steady=True`, `SS=1` and `SS=2`) take forward derivatives
   only: `derivatives="reverse"` is refused, and `"auto"` picks forward. Forward is exact
   but costs one direction per parameter in `wrt`, so with many parameters it is slower than
-  reverse would be. Second derivatives through a steady state are refused.
-- **Steady state, resets and infusions whose duration or rate the model sets**
-  (`duration centr = D1`, `RATE` = -1 or -2) run on the scipy and JAX backends; the native
-  backend and stacked batches refuse them ([Doses and regimens](../guide/doses.md#steady-state-doses-and-resets)).
+  reverse would be. Second derivatives through a steady state or a reset need the JAX
+  backend (the default); the native backend gives first derivatives only.
+- **Stacked batches refuse steady state and resets.** The scipy, JAX and native backends
+  run them ([Doses and regimens](../guide/doses.md#steady-state-doses-and-resets)).
+- **Infusions whose duration or rate the model sets** (`duration centr = D1`, `RATE` = -1
+  or -2) run on the scipy and JAX backends; the native backend and stacked batches refuse
+  them.
 - **A dose at steady state needs a model without events** (`when ...:` blocks): the cycles
   would have to replay them. Give the doses that lead to the steady state, or start from a
   pre-run state ([Simulation and exploration](../guide/simulation.md)).
