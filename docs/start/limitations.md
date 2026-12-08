@@ -13,10 +13,11 @@ Problems found in released versions, and their fixes, are a different list:
   PK: exact to the solver's tolerance, but slower than a formula would be. If you know the
   closed form, write it as a [model given by formulas](../guide/formulas.md), which needs
   no solver.
-- **Parameters are constant during a run.** A value that changes over time (weight,
-  creatinine clearance, a concomitant drug) can be written as a formula of `t` with a
-  conditional (`x1 if t < 24 else x2`), but there are no per-subject tables of values over
-  time.
+- **Parameters given over time** (`tq.series`: a weight or a creatinine clearance per
+  visit, [Simulation and exploration](../guide/simulation.md#parameters-over-time-tqseries))
+  have no derivatives with respect to their values: such a parameter cannot be in `wrt`
+  (refused). The other parameters' derivatives are exact. The native backend and stacked
+  batches refuse series.
 - **No circular definitions.** Named formulas that depend on each other (`a = b + 1`,
   `b = 2*a`) are refused: they are algebraic equations to be solved at every step (a DAE),
   and TenQSP solves ODEs. Solve the equations by hand where you can, and write the solution.
@@ -26,10 +27,19 @@ Problems found in released versions, and their fixes, are a different list:
 
 ## Doses
 
-- **No steady-state doses.** Give the doses that lead to the steady state (`ADDL`, `II`), or
-  start from a pre-run state ([Simulation and exploration](../guide/simulation.md)).
-- From NONMEM dose tables, **resets** (`EVID` 3 or 4) and **rates or durations modelled in
-  the model** (`RATE` = -1 or -2) are refused ([Doses and regimens](../guide/doses.md)).
+- **Doses at steady state** (`steady=True`, `SS=1` and `SS=2`) take forward derivatives
+  only: `derivatives="reverse"` is refused, and `"auto"` picks forward. Forward is exact
+  but costs one direction per parameter in `wrt`, so with many parameters it is slower than
+  reverse would be. Second derivatives through a steady state or a reset need the JAX
+  backend (the default); the native backend gives first derivatives only.
+- **Stacked batches refuse steady state and resets.** The scipy, JAX and native backends
+  run them ([Doses and regimens](../guide/doses.md#steady-state-doses-and-resets)).
+- **Infusions whose duration or rate the model sets** (`duration centr = D1`, `RATE` = -1
+  or -2) run on the scipy and JAX backends; the native backend and stacked batches refuse
+  them.
+- **A dose at steady state needs a model without events** (`when ...:` blocks): the cycles
+  would have to replay them. Give the doses that lead to the steady state, or start from a
+  pre-run state ([Simulation and exploration](../guide/simulation.md)).
 
 ## Estimation and exchange
 
