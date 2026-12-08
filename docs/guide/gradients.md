@@ -309,8 +309,10 @@ operations, each with a fixed cost. The two backends take the same steps up to r
 results agree closely; `fs.backend` says which one ran. The first build of a model compiles
 its native solver (seconds to a minute, cached on disk: later builds load it). It covers
 forward and no derivatives, conditions on time (their switch times are segment boundaries,
-as on the JAX backend, and move with the parameters), and models without events or noise
-floors; elsewhere it is refused, with the reason, and the JAX backend runs.
+as on the JAX backend, and move with the parameters), steady-state doses and resets, and
+models without events or noise floors; elsewhere it is refused, with the reason, and the JAX
+backend runs. Its derivatives are first derivatives: `jax.hessian` of a native function is
+refused (use the JAX backend).
 
 ```python
 fn = sim.function(subjects, wrt=["CL", "V"], backend="native")

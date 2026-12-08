@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 
 import jax
+import jax.numpy as jnp
 import numpy as np
 import pytest
 
@@ -343,8 +344,6 @@ def test_function_refusals(one):
                      times=[1, 24])  # fmt: skip
     with pytest.raises(ValueError, match="derivatives='reverse' is not available"):
         sim.function(sc, wrt=["CL"], derivatives="reverse")
-    with pytest.raises(ValueError, match="backend='native' is not possible here"):
-        sim.function([sc, sc], wrt=["CL"], backend="native")
     with pytest.raises(ValueError, match="batch='stacked' is not possible here"):
         sim.function([sc, sc], wrt=["CL"], batch="stacked")
     with pytest.raises(ValueError, match="its time cannot move"):
@@ -361,8 +360,79 @@ def test_function_refusals(one):
     np.testing.assert_allclose(np.asarray(g(g.x0)["A"]), sim(reset)["A"], rtol=1e-6)
     d = np.asarray(jax.jacfwd(lambda x: g(x)["A"])(g.x0))[:, 1]
     np.testing.assert_allclose(d, [0.0, 0.0], atol=1e-12)  # forgotten at the reset
-    with pytest.raises(ValueError, match="Second derivatives"):
-        jax.hessian(lambda x: f(x)["A"][-1])(f.x0)
+    with pytest.raises(ValueError, match="not in reverse"):  # forward only, as elsewhere
+        jax.jacrev(jax.grad(lambda x: f(x)["A"][-1]))(f.x0)
+
+
+@pytest.mark.parametrize("steady", [True, "add"])
+def test_second_derivatives_closed_form(one, steady):
+    """jax.hessian through a steady state: the steady state's own derivative comes from the
+    implicit function theorem, so the derivative of the first derivatives is exact (one
+    compartment, the closed form; SS=2 from a start of 0 is the same)."""
+    sim = one.simulator(outputs=["A"], rtol=1e-10, atol=1e-12)
+    times = (1.0, 5.0, 12.0)
+    sc = tq.Scenario(regimen=tq.bolus("A", 100, start=0, every=12, steady=steady), times=times)
+    f = sim.function(sc, wrt=["CL", "V"])
+
+    def closed(x):
+        k = x[0] / x[1]
+        ss = 100 * jnp.exp(-12 * k) / (1 - jnp.exp(-12 * k))  # the trough at steady state
+        return (ss + 100) * jnp.exp(-k * jnp.array(times))
+
+    H = jax.hessian(lambda x: jnp.sum(f(x)["A"] ** 2))(f.x0)
+    Hc = jax.hessian(lambda x: jnp.sum(closed(x) ** 2))(f.x0)
+    np.testing.assert_allclose(np.asarray(H), np.asarray(Hc), rtol=1e-7)
+
+
+@pytest.mark.parametrize(
+    "regimen",
+    [
+        tq.bolus("depot", 100, start=0, every=12, steady=True),
+        tq.bolus("depot", 100, times=[0]) + tq.bolus("depot", 80, start=6, every=12, steady="add"),
+        tq.bolus("depot", 100, times=[0]) + tq.reset(at=24) + tq.bolus("depot", 50, times=[24]),
+        tq.infusion("centr", amount=100, duration=2, start=0, every=12, steady=True),
+    ],
+    ids=["steady", "add", "reset", "infusion"],
+)
+def test_second_derivatives_match_differences(oral, regimen):
+    """Two compartments (Phi_y a full matrix): the Hessian against central differences of
+    the forward Jacobian."""
+    sim = oral.simulator(outputs=["centr"], rtol=1e-11, atol=1e-12)
+    f = sim.function(tq.Scenario(regimen=regimen, times=(1, 7, 13, 30)), wrt=["ka", "CL", "V"])
+    loss = lambda x: jnp.sum(f(x)["centr"] ** 2)  # noqa: E731
+    H = np.asarray(jax.hessian(loss)(f.x0))
+    g = jax.grad(loss)
+    x0 = np.asarray(f.x0)
+    fd = np.column_stack([
+        (np.asarray(g(x0 + h * e)) - np.asarray(g(x0 - h * e))) / (2 * h)
+        for e, h in zip(np.eye(3), 1e-5 * x0, strict=True)
+    ])  # fmt: skip
+    np.testing.assert_allclose(H, fd, rtol=1e-5, atol=1e-6 * np.abs(H).max())
+    np.testing.assert_allclose(H, H.T, rtol=1e-8, atol=1e-10 * np.abs(H).max())
+
+
+@pytest.mark.slow  # forward over linearize through the pieces: a long compile
+def test_second_derivatives_through_linearize(oral):
+    """Forward over jax.linearize (as a fit builds each unit's quadratic predictions) gives
+    the same second derivatives as jax.jacfwd twice, for a batch through a steady state."""
+    import jax.numpy as jnp
+
+    sim = oral.simulator(outputs=["centr"], rtol=1e-10, atol=1e-12)
+    reg = tq.bolus("depot", 100, start=0, every=12, steady=True)
+    scs = [tq.Scenario(name=str(i), regimen=reg, times=(0.5, 2, 8, 12)) for i in range(2)]
+    f = sim.function(scs, wrt=["ka", "CL", "V"], check=False)
+    P0 = jnp.array([[0.8, 1.5, 15.0], [1.1, 2.0, 10.0]])
+    T = jnp.eye(3)[:, None, :] * jnp.ones((1, 2, 1))  # each unit's own parameter
+
+    def sens(P):
+        _, lin = jax.linearize(lambda Q: f(Q)["centr"], P)
+        return jax.vmap(lin)(T)
+
+    K = np.asarray(jax.vmap(lambda t: jax.jvp(sens, (P0,), (t,))[1])(T))  # (a, b, u, m)
+    H = np.asarray(jax.jacfwd(jax.jacfwd(lambda Q: f(Q)["centr"]))(P0))
+    ref = np.stack([H[u, :, u, :, u, :] for u in range(2)])  # (u, m, a, b)
+    np.testing.assert_allclose(np.transpose(K, (2, 3, 0, 1)), ref, rtol=1e-6,
+                               atol=1e-8 * np.abs(ref).max())  # fmt: skip
 
 
 # ----------------------------------------------------------------- simulator functions
@@ -483,6 +553,29 @@ def test_function_without_derivatives(one):
                                rtol=1e-7)  # fmt: skip
     with pytest.raises(ValueError, match="derivatives=False"):
         jax.grad(lambda x: f(x)["A"][0])(f.x0)
+
+
+@pytest.mark.parametrize(
+    "regimen",
+    [
+        tq.bolus("depot", 100, start=0, every=12, steady=True),
+        tq.bolus("depot", 100, times=[0]) + tq.reset(at=24) + tq.bolus("depot", 50, times=[24]),
+    ],
+    ids=["steady", "reset"],
+)
+def test_function_without_derivatives_several_parameters(oral, regimen):
+    """derivatives=False with more than one parameter in wrt gives the values it gives with
+    derivatives, to the tolerance (the steps differ: with derivatives, they are controlled
+    too)."""
+    sim = oral.simulator(outputs=["centr"], **TOL)
+    sc = tq.Scenario(regimen=regimen, times=(1, 12, 30))
+    plain = sim.function(sc, wrt=["ka", "CL", "V"], derivatives=False)
+    full = sim.function(sc, wrt=["ka", "CL", "V"])
+    np.testing.assert_allclose(np.asarray(plain(plain.x0)["centr"]),
+                               np.asarray(full(full.x0)["centr"]), rtol=1e-6)  # fmt: skip
+    batch = sim.function([sc, sc], wrt=["ka", "CL", "V"], derivatives=False)
+    np.testing.assert_allclose(np.asarray(batch(batch.x0)["centr"])[1],
+                               np.asarray(full(full.x0)["centr"]), rtol=1e-6)  # fmt: skip
 
 
 # --------------------------------------------------------------------------- batches

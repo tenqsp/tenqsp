@@ -378,3 +378,26 @@ def test_explain_mentions_them(oral):
     text = tq.Model.from_text(ONE + "dose centr at t=0: 100 over D1\n").explain()
     assert "infused over D1" in text and "each lasts D1" in text and "each runs at R1" in text
     assert "Resets: at t = 180" in oral.explain()
+
+
+@pytest.mark.parametrize("steady", [None, True], ids=["plain", "steady"])
+@pytest.mark.parametrize("set_by", ["duration", "rate"])
+def test_second_derivatives(one, set_by, steady):
+    """jax.hessian through an infusion whose duration (rate) the model sets, alone and at
+    steady state: against central differences of the gradient (outputs away from the
+    infusion's end, where the outputs have a kink)."""
+    import jax.numpy as jnp
+
+    rep = {"start": 0, "every": 12, "steady": True} if steady else {"times": [0]}
+    reg = tq.infusion("centr", amount=100, **{set_by: "model"}, **rep)
+    sim = one.simulator(outputs=["C"], **TOL)
+    names = ["CL", "V", "D1" if set_by == "duration" else "R1"]
+    f = sim.function(tq.Scenario(regimen=reg, times=(1, 5, 9)), wrt=names)
+    loss = lambda x: jnp.sum(f(x)["C"] ** 2)  # noqa: E731
+    H = np.asarray(jax.hessian(loss)(f.x0))
+    g, x0 = jax.grad(loss), np.asarray(f.x0)
+    fd = np.column_stack([
+        (np.asarray(g(x0 + h * e)) - np.asarray(g(x0 - h * e))) / (2 * h)
+        for e, h in zip(np.eye(3), 1e-5 * x0, strict=True)
+    ])  # fmt: skip
+    np.testing.assert_allclose(H, fd, rtol=1e-5, atol=1e-6 * np.abs(H).max())
