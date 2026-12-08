@@ -254,3 +254,68 @@ observable conc = centr/V
     np.testing.assert_allclose(yn[0], yj[0], rtol=1e-8)
     Jn = np.asarray(jax.jacfwd(lambda X_: fn(X_)["conc"])(X))
     assert np.isfinite(Jn[0]).all()
+
+
+# ----------------------------------------------------------- steady state and resets
+
+
+def pieced():
+    """Steady-state doses (replacing and added), a reset, an infusion at steady state and a
+    plain run in one batch; rows read before the doses at a cut."""
+    times = (1, 7, tq.before(12), 12, 30)
+    regs = [
+        tq.bolus("depot", 100, start=0, every=12, steady=True),
+        tq.bolus("depot", 100, times=[0]) + tq.bolus("depot", 80, start=12, every=12,
+                                                     steady="add"),
+        tq.bolus("depot", 100, times=[0]) + tq.reset(at=12) + tq.bolus("depot", 50, times=[12]),
+        tq.infusion("centr", amount=100, duration=2, start=0, every=12, steady=True),
+        tq.bolus("depot", 100, times=[0, 12]),
+    ]  # fmt: skip
+    return [tq.Scenario(params={"ka": 0.8 + 0.2 * i}, regimen=r, times=times)
+            for i, r in enumerate(regs)]  # fmt: skip
+
+
+@pytest.mark.slow  # three native solvers to compile (1, 3 and 5 directions)
+def test_steady_state_and_resets():
+    """The cycles to a steady state and the run that gives its derivatives (by the implicit
+    function theorem) solved natively: values, steps and forward derivatives as the JAX
+    backend's."""
+    sim = tq.Model.from_text(PK).simulator(outputs=["conc"], **TIGHT)
+    _, fn = compare(sim, pieced(), ["ka", "CL", "V"])
+    assert fn.status(fn.x0) == ("ok",) * 5
+
+
+def test_steady_state_without_derivatives():
+    sim = tq.Model.from_text(PK).simulator(outputs=["conc"], **TIGHT)
+    fj = sim.function(pieced(), wrt=["ka"], derivatives=False)
+    fn = sim.function(pieced(), wrt=["ka"], derivatives=False, backend="native")
+    X = jnp.asarray(fj.x0)
+    np.testing.assert_allclose(np.asarray(fn(X)["conc"]), np.asarray(fj(X)["conc"]),
+                               rtol=1e-10)  # fmt: skip
+
+
+def test_steady_state_refusals():
+    """First derivatives only (second ones need the JAX backend, whose steady state is
+    differentiable twice); parameters over time stay on the JAX backend."""
+    sim = tq.Model.from_text(PK).simulator(outputs=["conc"], **TIGHT)
+    fn = sim.function(pieced(), wrt=["ka", "CL", "V"], backend="native")
+    with pytest.raises(ValueError, match="first derivatives only"):
+        jax.hessian(lambda X: jnp.sum(fn(X)["conc"][:, 0]))(jnp.asarray(fn.x0))
+    over = [tq.Scenario(params={"CL": tq.series([0, 20], [4, 5])}, regimen=sc.regimen,
+                        times=sc.times) for sc in pieced()[:2]]  # fmt: skip
+    with pytest.raises(ValueError, match="given over time"):
+        sim.function(over, wrt=["ka"], backend="native")
+
+
+@pytest.mark.slow
+def test_no_steady_state():
+    from tenqsp.backends.scipy_backend import SolverError
+
+    grow = tq.Model.from_text("model grow_native\nparam r=0.1\nd_t(B) = r\n")
+    reg = tq.bolus("B", 1, start=0, every=12, steady=True)
+    scs = [
+        tq.Scenario(regimen=reg, times=(1, 12)),
+        tq.Scenario(regimen=tq.Regimen(), times=(1, 12)),
+    ]
+    with pytest.raises(SolverError, match="no steady state"):
+        grow.simulator(outputs=["B"]).function(scs, wrt=["r"], backend="native")

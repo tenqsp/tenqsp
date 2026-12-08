@@ -28,6 +28,7 @@ FIRST_STEP_FLOOR = 1e-8
 SENS_FLOOR = 1e-12
 OK, TOO_SMALL_STEP, TOO_MANY_STEPS, NOT_FINITE = 0, 1, 2, 9
 BAD_REGIMEN = 6  # as jax_backend
+STEADY_NOT_REACHED = 12  # as steady_function
 
 _KAPPA = np.array([0.0, -0.1850, -1 / 9, -0.0823, -0.0415, 0.0])
 _GAMMA = np.zeros(MAX_ORDER + 1)
@@ -657,3 +658,109 @@ def _segment_theta(theta, sw_slot, a, cands, t1):
     th = theta.copy()
     th[sw_slot] = 0.5 * (a + min(b, t1))
     return th
+
+
+@njit(cache=True, nogil=True, error_model="numpy")
+def steady_one(theta, theta_dot, y_from, y0_dot, b_time, b_time_dot, b_index, rise, rise_dot,
+               i_start, i_start_dot, i_stop, i_stop_dot, i_index, i_rise, i_rise_dot,
+               t0, t1, t_out, rtol, atol, max_step, max_steps, sw_time, sw_time_dot,
+               sw_slot, before, enabled, max_cycles, noise, jump_ahead):  # fmt: skip
+    """The steady state of the interval ``(t0, t1)`` (its doses as ``run_one``), from
+    ``y_from``: the cycles with the rule of ``steady._steady_rule`` (jumping ahead along a
+    steady rate of convergence), then, with directions, one run from the steady state ``y``
+    carrying them (``theta_dot``, ``y0_dot``). Returns ``y``, the state ``Phi`` one interval
+    after it, its directions (P, n), status, most steps in a segment, cycles. Not
+    ``enabled``: ``y_from`` back, nothing run."""
+    n = y_from.size
+    P = theta_dot.shape[0]
+    y = y_from.copy()
+    S = np.zeros((P, n))
+    if not enabled:
+        return y, y.copy(), S, OK, 0, 0
+    none = theta_dot[:0]
+    most = 0
+    err_prev = np.nan
+    q_prev = np.nan
+    since = 0
+    done = False
+    k = 0
+    while k < max_cycles:
+        k += 1
+        ys, _, status, steps = run_one(
+            theta, none, y, y0_dot[:0], b_time, b_time_dot[:0], b_index, rise, rise_dot[:0],
+            i_start, i_start_dot[:0], i_stop, i_stop_dot[:0], i_index, i_rise, i_rise_dot[:0],
+            t0, t1, t_out, rtol, atol, max_step, max_steps, sw_time, sw_time_dot[:0],
+            sw_slot, before,
+        )  # fmt: skip
+        most = max(most, steps)
+        if status != OK:
+            return y, y.copy(), S, status, most, k
+        y1 = ys[0]
+        err = 0.0
+        for i in range(n):
+            e = abs(y1[i] - y[i]) / (atol[i] + rtol * abs(y1[i]))
+            if np.isnan(e):  # NaN wins, as np.max
+                err = e
+                break
+            if e > err:
+                err = e
+        since += 1
+        known = np.isfinite(err_prev) and err_prev > 0
+        q = err / err_prev if known else np.nan
+        known = np.isfinite(q)
+        qs = q if (known and q < 1) else 0.5
+        remaining_ok = (not known) or q >= 1 or err * qs / (1 - qs) <= 1 or err <= noise
+        if err == 0 or (err <= 1 and remaining_ok):
+            y = y1.copy()
+            done = True
+            break
+        jump = (known and np.isfinite(q_prev) and since >= 3 and q > 0 and q < 0.999
+                and abs(q - q_prev) <= jump_ahead * q)  # fmt: skip
+        if jump:
+            yj = y1 + (y1 - y) * (qs / (1 - qs))
+            for i in range(n):
+                if not np.isfinite(yj[i]) or (y1[i] >= 0 and yj[i] < 0):
+                    jump = False
+            if jump:
+                y = yj
+                err_prev = np.nan
+                q_prev = np.nan
+                since = 0
+                continue
+        y = y1.copy()
+        err_prev = err
+        q_prev = q
+    if not done:
+        return y, y.copy(), S, STEADY_NOT_REACHED, most, k
+    if P == 0:
+        return y, y.copy(), S, OK, most, k
+    ys, ss, status, steps = run_one(
+        theta, theta_dot, y, y0_dot, b_time, b_time_dot, b_index, rise, rise_dot, i_start,
+        i_start_dot, i_stop, i_stop_dot, i_index, i_rise, i_rise_dot, t0, t1, t_out, rtol,
+        atol, max_step, max_steps, sw_time, sw_time_dot, sw_slot, before,
+    )  # fmt: skip
+    most = max(most, steps)
+    return y, ys[0].copy(), ss[0].copy(), status, most, k
+
+
+@njit(cache=True, nogil=True, error_model="numpy")
+def steady_many(lo, hi, theta, theta_dot, y_from, y0_dot, b_time, b_time_dot, b_index, rise,
+                rise_dot, i_start, i_start_dot, i_stop, i_stop_dot, i_index, i_rise,
+                i_rise_dot, t0, t1, t_out, rtol, atol, max_step, max_steps, sw_time,
+                sw_time_dot, sw_slot, before, enabled, max_cycles, noise, jump_ahead, Y, PHI,
+                SS, st, mo, kk):  # fmt: skip
+    """Scenarios ``lo`` to ``hi`` of a batch, each as ``steady_one``."""
+    for j in range(lo, hi):
+        y, phi, s, status, most, k = steady_one(
+            theta[j], theta_dot[j], y_from[j], y0_dot[j], b_time[j], b_time_dot[j],
+            b_index[j], rise[j], rise_dot[j], i_start[j], i_start_dot[j], i_stop[j],
+            i_stop_dot[j], i_index[j], i_rise[j], i_rise_dot[j], t0[j], t1[j], t_out[j],
+            rtol[j], atol[j], max_step[j], max_steps[j], sw_time[j], sw_time_dot[j],
+            sw_slot[j], before[j], enabled[j], max_cycles[j], noise[j], jump_ahead[j],
+        )  # fmt: skip
+        Y[j] = y
+        PHI[j] = phi
+        SS[j] = s
+        st[j] = status
+        mo[j] = most
+        kk[j] = k

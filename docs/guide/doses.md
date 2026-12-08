@@ -626,8 +626,12 @@ Second derivatives (`jax.hessian`, or `jax.jacfwd` of `jax.grad`) work through a
 state and a reset: the steady state's derivative comes from the implicit function theorem, and
 differentiating it again gives the exact second derivatives.
 
-Not yet: reverse derivatives (`derivatives="reverse"`), the native backend and stacked batches
-refuse these regimens with the reason; derivatives through a
+A list of scenarios with these regimens also runs on the native backend
+(`backend="native"`, [Gradients](gradients.md)), steady states included, with first
+derivatives; for second derivatives use the JAX backend (the default).
+
+Not yet: reverse derivatives (`derivatives="reverse"`) and stacked batches refuse these
+regimens with the reason; derivatives through a
 steady state of a model with more than 500 states are refused too. A dose time in `wrt`
 moves within its piece of the run only: a dose given at a reset or steady-state time cannot
 move, and one moved across such a time gives NaN (`f.status` says why).

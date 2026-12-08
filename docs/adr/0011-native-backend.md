@@ -76,3 +76,9 @@ derivatives within 1e-11, on the tests' models.
 - Results agree with the JAX backend to round-off, not bit for bit.
 - Not yet native: models with events or noise floors, reverse derivatives, the sparse tier;
   they stay on the JAX backend.
+- Steady-state doses and resets (added 2026-12): each piece of such a scenario runs
+  natively, and each steady state (its cycles and the run of `p + n` directions that gives
+  its derivatives) in one native call (`steady_one`), so the piece loop crosses to the
+  native solver a few times per evaluation, not once per cycle. A population fit through
+  steady-state doses (24 units, oral model, Laplace) went from 1281 s on the JAX backend to
+  34 s.
