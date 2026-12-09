@@ -59,7 +59,9 @@ testpaths = ["tests"]
 # -p no:jaxtyping: that plugin imports numpy before conftest.py can give each worker one BLAS
 # thread (tests/conftest.py); with it every worker ran 65 threads and big solves slowed 10x
 addopts = "-ra --strict-markers -m 'not slow and not bench' -n auto --maxprocesses 8 -p no:jaxtyping"
-timeout = 120
+# per test: catches a hang, not a slow test; a long compile under parallel load on a shared
+# CI runner took over 120 s for tests that take 55 s alone
+timeout = 300
 # scipy's BDF subtracts a not-yet-written row of its np.empty difference table on the first
 # step (overwritten before use; see scipy_backend._segment); tests that call solve_ivp
 # directly can see the warning when that memory happens to hold a NaN pattern
