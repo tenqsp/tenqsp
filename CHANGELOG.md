@@ -5,6 +5,12 @@ versioning; `0.x` releases may change the API.
 
 ## [Unreleased]
 
+## [0.9.6] — 2026-12-11
+Dosing as NONMEM data give it: steady-state doses and resets (SS, EVID 3 and 4), infusions
+whose duration or rate the model sets (RATE -2 and -1), outputs just before a dose
+(troughs), and parameters given over time (covariates measured during a run). Steady-state
+doses also run on the native backend. Results of models that ran before do not change.
+
 ### Added
 - **Infusions whose duration or rate the model sets** (NONMEM's RATE -2 and -1):
   `duration centr = D1` and `rate centr = R1` in a model (`m.infusion_duration`,
